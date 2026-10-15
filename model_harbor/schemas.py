@@ -31,12 +31,18 @@ class Message(BaseModel):
         return self
 
 
+class StreamOptions(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    include_usage: bool = False
+
+
 class ChatRequest(BaseModel):
     # Reject unsupported controls instead of silently pretending to honor them.
     model_config = ConfigDict(extra="forbid")
     model: str | None = None
     messages: list[Message] = Field(min_length=1)
     stream: bool = False
+    stream_options: StreamOptions | None = None
     temperature: float = Field(0.9, ge=0, le=2)
     top_p: float = Field(1, gt=0, le=1)
     top_k: int = Field(20, ge=-1)
@@ -114,7 +120,7 @@ class TranslateRequest(SamplingRequest):
 
 
 class ResponsesRequest(BaseModel):
-    """Stateless, non-streaming Responses subset; unsupported fields are rejected."""
+    """Stateless Responses subset; unsupported fields are rejected."""
 
     model_config = ConfigDict(extra="forbid")
     model: str | None = None

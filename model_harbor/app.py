@@ -87,7 +87,16 @@ def create_app(settings: Settings | None = None, *, transport=None) -> FastAPI:
             follow_redirects=False,
         ) as client:
             app.state.engine = EngineClient(settings, client)
-            yield
+            if settings.management_enabled:
+                from .manager import ModelManager
+
+                app.state.manager = ModelManager(settings, client)
+                app.state.manager.claim()
+            try:
+                yield
+            finally:
+                if settings.management_enabled:
+                    await app.state.manager.close()
 
     app = FastAPI(title="Model Harbor", version="0.1.0", lifespan=lifespan)
     app.add_middleware(BodyLimitMiddleware, limit=settings.max_request_bytes)
@@ -96,7 +105,7 @@ def create_app(settings: Settings | None = None, *, transport=None) -> FastAPI:
             CORSMiddleware,
             allow_origins=settings.cors_origins,
             allow_credentials=False,
-            allow_methods=["GET", "POST"],
+            allow_methods=["GET", "POST", "DELETE"],
             allow_headers=["Authorization", "Content-Type"],
         )
 
@@ -132,6 +141,10 @@ def create_app(settings: Settings | None = None, *, transport=None) -> FastAPI:
 
     @api.post("/v1/chat/completions", tags=["inference"])
     async def chat(body: ChatRequest, request: Request):
+        if body.stream:
+            from .streaming import chat_response
+
+            return await chat_response(body, request.app.state.engine)
         return await complete(body, request.app.state.engine)
 
     @api.post("/v1/responses", tags=["inference"])
@@ -175,15 +188,20 @@ def create_app(settings: Settings | None = None, *, transport=None) -> FastAPI:
             )
         except ValidationError as exc:
             raise HTTPException(422, "Invalid Responses messages") from exc
+        if body.stream:
+            from .streaming import responses_response
+
+            return await responses_response(chat_body, request.app.state.engine)
         result = await complete(chat_body, request.app.state.engine)
         text = result["choices"][0]["message"]["content"]
+        incomplete = result["choices"][0]["finish_reason"] == "length"
         return {
             "id": f"resp_{uuid4().hex}",
             "object": "response",
             "created_at": result["created"],
-            "status": "completed",
+            "status": "incomplete" if incomplete else "completed",
             "error": None,
-            "incomplete_details": None,
+            "incomplete_details": {"reason": "max_output_tokens"} if incomplete else None,
             "model": result["model"],
             "store": False,
             "output": [
@@ -313,11 +331,45 @@ def create_app(settings: Settings | None = None, *, transport=None) -> FastAPI:
             for url, result in zip(representatives, results)
         }
         statuses = {name: status_by_url[route.url] for name, route in settings.models.items()}
-        healthy = all(statuses.values())
+        healthy = bool(statuses) and all(statuses.values())
         return JSONResponse(
             {"status": "ready" if healthy else "degraded", "models": statuses},
             status_code=200 if healthy else 503,
         )
 
+    async def admin_auth(request: Request):
+        if not settings.management_enabled:
+            raise HTTPException(404, "Model management is disabled")
+        supplied = request.headers.get("authorization", "")
+        if not hmac.compare_digest(supplied.encode(), f"Bearer {settings.management_key}".encode()):
+            raise HTTPException(401, "Invalid management key")
+
+    from .runtime.config import EngineSpec
+
+    admin = APIRouter(
+        prefix="/admin/engines", tags=["management"], dependencies=[Depends(admin_auth)]
+    )
+
+    @admin.post("", status_code=202)
+    async def start_engine(body: EngineSpec, request: Request):
+        return await request.app.state.manager.start(body)
+
+    @admin.get("")
+    async def list_engines(request: Request):
+        return {"data": [entry.public() for entry in request.app.state.manager.engines.values()]}
+
+    @admin.get("/{engine_id}")
+    async def engine_status(engine_id: str, request: Request):
+        return request.app.state.manager.get(engine_id).public()
+
+    @admin.get("/{engine_id}/logs")
+    async def engine_logs(engine_id: str, request: Request):
+        return Response(request.app.state.manager.logs(engine_id), media_type="text/plain")
+
+    @admin.delete("/{engine_id}")
+    async def stop_engine(engine_id: str, request: Request):
+        return await request.app.state.manager.stop(engine_id)
+
+    app.include_router(admin)
     app.include_router(api)
     return app

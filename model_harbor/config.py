@@ -7,6 +7,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class ModelRoute(BaseModel):
     url: str
     owned_by: str = "local"
+    api_key: str | None = Field(None, repr=False)
 
     @model_validator(mode="after")
     def validate_url(self):
@@ -21,6 +22,13 @@ class ModelRoute(BaseModel):
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="HARBOR_", env_file=".env", extra="ignore")
+
+    management_enabled: bool = False
+    management_key: str = Field("", repr=False)
+    runtime_dir: str = ".harbor"
+    model_roots: list[str] = Field(default_factory=list)
+    engine_stop_timeout_seconds: float = Field(15, gt=0)
+    engine_poll_seconds: float = Field(1, gt=0)
 
     host: str = "127.0.0.1"
     port: int = Field(5057, ge=1, le=65535)
@@ -49,7 +57,9 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_models(self):
-        if self.default_model not in self.models:
+        if self.management_enabled and not self.management_key:
+            raise ValueError("management_key is required when model management is enabled")
+        if self.default_model not in self.models and not self.management_enabled:
             raise ValueError("default_model must be registered in models")
         if any(not name.strip() for name in self.models):
             raise ValueError("Model names cannot be blank")

@@ -104,8 +104,8 @@ def test_invalid_requests(gateway, body):
     assert not calls
 
 
-def test_stream_rejected(gateway):
-    assert chat(gateway[0], stream=True).status_code == 400
+def test_stream_rejects_old_non_streaming_engine(gateway):
+    assert chat(gateway[0], stream=True).status_code == 502
 
 
 @pytest.mark.parametrize(

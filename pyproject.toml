@@ -7,10 +7,14 @@ name = "model-harbor"
 version = "0.1.0"
 description = "Local MaaS gateway for independently deployed model engines"
 requires-python = ">=3.11"
-dependencies = ["fastapi>=0.115,<1", "uvicorn[standard]>=0.30,<1", "httpx>=0.27,<1", "pillow>=11,<13", "jsonschema>=4.23,<5", "pydantic-settings>=2.6,<3"]
+dependencies = ["fastapi>=0.115,<1", "uvicorn[standard]>=0.30,<1", "httpx>=0.27,<1", "pillow>=11,<13", "jsonschema>=4.23,<5", "pydantic-settings>=2.6,<3", "prometheus-client>=0.21,<1"]
 
 [project.optional-dependencies]
+gpu = ["vllm>=0.10; sys_platform == 'linux'", "transformers>=4.51"]
 dev = ["pytest>=8,<10", "ruff>=0.9,<1"]
+
+[project.scripts]
+model-harbor = "model_harbor.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["model_harbor*"]

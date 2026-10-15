@@ -1,5 +1,6 @@
 import json
 import time
+from dataclasses import dataclass
 from uuid import uuid4
 
 from fastapi import HTTPException
@@ -25,9 +26,17 @@ def thinking_enabled(body: ChatRequest) -> bool:
     return value
 
 
-async def complete(body: ChatRequest, engine: EngineClient) -> dict:
-    if body.stream:
-        raise HTTPException(400, "Streaming is not supported by the internal engine adapter")
+@dataclass
+class PreparedChat:
+    model: str
+    payload: dict
+    schema: dict | None
+    tools: list[dict]
+    required_name: str | None
+    enabled: bool
+
+
+async def prepare(body: ChatRequest, engine: EngineClient) -> PreparedChat:
     model = body.model or engine.settings.default_model
     engine.route(model)
     settings = engine.settings
@@ -143,11 +152,29 @@ async def complete(body: ChatRequest, engine: EngineClient) -> dict:
         do_sample=body.temperature > 0,
         enable_thinking=enabled,
     )
+    return PreparedChat(model, payload, schema, tools, required_name, enabled)
+
+
+async def complete(body: ChatRequest, engine: EngineClient) -> dict:
+    prepared = await prepare(body, engine)
     started = time.perf_counter()
-    result = await engine.generate(model, payload)
+    result = await engine.generate(prepared.model, prepared.payload)
+    return format_completion(body, prepared, result, (time.perf_counter() - started) * 1000)
+
+
+def format_completion(
+    body: ChatRequest, prepared: PreparedChat, result: dict, gateway_ms=0
+) -> dict:
+    model, schema, tools, required_name, enabled = (
+        prepared.model,
+        prepared.schema,
+        prepared.tools,
+        prepared.required_name,
+        prepared.enabled,
+    )
     text = result.get("parsed_text", result.get("raw_text", ""))
     message = {"role": "assistant", "content": text}
-    finish = "stop"
+    finish = "length" if result.get("finish_reason") == "length" else "stop"
     calls = result.get("tool_calls") or []
     if not isinstance(calls, list):
         raise HTTPException(502, "Invalid model tool calls")
@@ -212,6 +239,6 @@ async def complete(body: ChatRequest, engine: EngineClient) -> dict:
         },
         "timing": {
             "inference_ms": result.get("inference_ms", 0),
-            "gateway_ms": (time.perf_counter() - started) * 1000,
+            "gateway_ms": gateway_ms,
         },
     }
