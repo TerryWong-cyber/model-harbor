@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 from model_harbor.app import create_app
 from model_harbor.config import ModelRoute, Settings
 from model_harbor.engine import EngineClient
+from model_harbor.runtime.gemma import parse_gemma_output
 from model_harbor.runtime.parsing import parse_qwen_tool_calls, split_qwen_reasoning
 from model_harbor.schemas import ChatRequest
 from model_harbor.streaming import IncrementalParser, chat_response
@@ -35,13 +36,27 @@ def streaming_gateway():
     async def upstream(request):
         calls.append(request)
         raw = state["raw"]
-        events = [{"type": "delta", "text": char} for char in raw]
+        metadata = state.get("metadata", {})
+        events = [{"type": "delta", "text": char, **metadata} for char in raw]
         if state.get("error"):
             events.append({"type": "error", "message": "private internal error"})
         elif not state.get("truncated"):
-            result = result_for(raw, state["thinking"])
+            if metadata.get("model_family") == "gemma4":
+                reasoning, text, parsed_calls = parse_gemma_output(
+                    raw, state["thinking"], metadata.get("reasoning_in_prompt", False)
+                )
+                result = {
+                    "parsed_text": text,
+                    "reasoning_content": reasoning,
+                    "tool_calls": parsed_calls,
+                    "prompt_tokens": 3,
+                    "completion_tokens": len(raw),
+                    "finish_reason": "stop",
+                }
+            else:
+                result = result_for(raw, state["thinking"])
             result.update(state.get("result_update", {}))
-            events.append({"type": "done", "result": result})
+            events.append({"type": "done", "result": result, **metadata})
         content = "".join(json.dumps(event, ensure_ascii=False) + "\n" for event in events).encode()
 
         class Fragmented(httpx.AsyncByteStream):
@@ -241,3 +256,46 @@ def test_stream_is_incremental_and_close_releases_slot():
             assert not engine.slots.locked()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("reasoning_in_prompt", [False, True])
+def test_gemma_chat_stream_reasoning_and_tools(streaming_gateway, reasoning_in_prompt):
+    client, state, _ = streaming_gateway
+    state.update(
+        raw=("" if reasoning_in_prompt else "<|channel>thought\n")
+        + '分析<channel|>查询：<|tool_call>call:lookup{q:<|"|>香港<|"|>,n:2}<tool_call|>',
+        thinking=True,
+        metadata={"model_family": "gemma4", "reasoning_in_prompt": reasoning_in_prompt},
+    )
+    tool = {"type": "function", "function": {"name": "lookup"}}
+    response = chat(client, enable_thinking=True, tools=[tool])
+    packets = events(response)
+    deltas = [packet["choices"][0]["delta"] for packet in packets]
+    assert "".join(delta.get("reasoning_content", "") for delta in deltas) == "分析"
+    assert "".join(delta.get("content", "") for delta in deltas) == "查询："
+    call = next(delta["tool_calls"][0] for delta in deltas if "tool_calls" in delta)
+    assert json.loads(call["function"]["arguments"]) == {"q": "香港", "n": 2}
+    assert packets[-1]["choices"][0]["finish_reason"] == "tool_calls"
+    assert "<|" not in response.text
+
+
+def test_gemma_responses_stream_and_literal_qwen_markup(streaming_gateway):
+    client, state, _ = streaming_gateway
+    state.update(raw="Gemma 正文 <think> literal<turn|>", metadata={"model_family": "gemma4"})
+    response = client.post("/v1/responses", json={"input": "hi", "stream": True})
+    packets = events(response)
+    assert packets[-1]["type"] == "response.completed"
+    assert packets[-1]["response"]["output"][0]["content"][0]["text"] == (
+        "Gemma 正文 <think> literal"
+    )
+
+
+def test_gemma_stream_final_result_mismatch_is_rejected(streaming_gateway):
+    client, state, _ = streaming_gateway
+    state.update(
+        raw="答案",
+        metadata={"model_family": "gemma4"},
+        result_update={"parsed_text": "different"},
+    )
+    packets = events(chat(client))
+    assert packets[-1]["error"]["code"] == "stream_error"

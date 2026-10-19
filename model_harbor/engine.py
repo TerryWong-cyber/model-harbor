@@ -1,10 +1,14 @@
 import asyncio
 import json
+import logging
+import time
+from contextlib import aclosing
 
 import httpx
 from fastapi import HTTPException
 
 from .config import Settings
+from .observability import DiagnosticError, diagnostics, error_fields, event, request_context
 
 
 class EngineClient:
@@ -23,11 +27,109 @@ class EngineClient:
 
     @staticmethod
     def headers(route):
-        return {"Authorization": f"Bearer {route.api_key}"} if route.api_key else {}
+        headers = {"Authorization": f"Bearer {route.api_key}"} if route.api_key else {}
+        context = request_context.get() or {}
+        if context.get("request_id"):
+            headers["X-Request-ID"] = context["request_id"]
+        return headers
 
     async def stream(self, model: str, payload: dict):
+        async with aclosing(self.observe(model, payload, streaming=True)) as iterator:
+            async for item in iterator:
+                yield item
+
+    async def generate(self, model: str, payload: dict) -> dict:
+        iterator = self.observe(model, payload, streaming=False)
+        async with aclosing(iterator):
+            return await anext(iterator)
+
+    async def observe(self, model, payload, *, streaming):
+        route = self.route(model)
+        started = time.perf_counter()
+        stats = {
+            "prompt_tokens": None,
+            "completion_tokens": None,
+            "total_tokens": None,
+            "inference_ms": None,
+            "queue_ms": None,
+            "upstream_ttft_ms": None,
+            "received_chars": 0,
+            "received_chunks": 0,
+            "usage_available": False,
+        }
+        base = {
+            "model": model,
+            "engine_url": route.url,
+            "stream": streaming,
+            "max_tokens": payload.get("max_tokens"),
+            "enable_thinking": payload.get("enable_thinking", False),
+        }
+        context = request_context.get()
+        if context is not None:
+            context.update(model=model, stream=streaming)
+        event("engine_request_started", **base)
+        outcome = "cancelled"
+        failure = {}
+        try:
+            if streaming:
+                iterator = self._stream(model, payload, stats=stats, started=started)
+                async with aclosing(iterator):
+                    async for item in iterator:
+                        if item["type"] == "delta":
+                            if stats["upstream_ttft_ms"] is None:
+                                stats["upstream_ttft_ms"] = round(
+                                    (time.perf_counter() - started) * 1000, 3
+                                )
+                            stats["received_chunks"] += 1
+                            stats["received_chars"] += len(item["text"])
+                        else:
+                            stats.update(diagnostics(item["result"]))
+                            stats["usage_available"] = (
+                                stats["prompt_tokens"] is not None
+                                and stats["completion_tokens"] is not None
+                            )
+                            outcome = "completed"
+                            context = request_context.get()
+                            if context is not None:
+                                context["telemetry"] = diagnostics(stats)
+                        yield item
+            else:
+                result = await self._generate(model, payload, stats=stats, started=started)
+                stats.update(diagnostics(result))
+                stats["usage_available"] = (
+                    stats["prompt_tokens"] is not None and stats["completion_tokens"] is not None
+                )
+                outcome = "completed"
+                context = request_context.get()
+                if context is not None:
+                    context["telemetry"] = diagnostics(stats)
+                yield result
+        except Exception as exc:
+            outcome = "failed"
+            failure = error_fields(exc)
+            stats.update(diagnostics(failure))
+            stats["usage_available"] = (
+                stats["prompt_tokens"] is not None and stats["completion_tokens"] is not None
+            )
+            raise
+        finally:
+            fields = {
+                **base,
+                **stats,
+                **failure,
+                "outcome": outcome,
+                "upstream_ms": round((time.perf_counter() - started) * 1000, 3),
+            }
+            event(
+                "engine_request_finished",
+                level=logging.ERROR if outcome == "failed" else logging.INFO,
+                **fields,
+            )
+
+    async def _stream(self, model: str, payload: dict, *, stats, started):
         route = self.route(model)
         async with self.slots:
+            stats["queue_ms"] = round((time.perf_counter() - started) * 1000, 3)
             try:
                 async with self.client.stream(
                     "POST",
@@ -65,7 +167,15 @@ class EngineClient:
                                 raise HTTPException(502, "Invalid engine stream event")
                             kind = event.get("type")
                             if kind == "error":
-                                raise HTTPException(502, "Model engine streaming failed")
+                                telemetry = diagnostics(event.get("diagnostics"))
+                                telemetry.setdefault("error_code", "upstream_stream_error")
+                                reason = telemetry.get("reasoning_parse_status")
+                                detail = (
+                                    f"Invalid thinking response: {reason}"
+                                    if reason in {"missing_end_tag", "missing_final_answer"}
+                                    else "Model engine streaming failed"
+                                )
+                                raise DiagnosticError(502, detail, telemetry)
                             if kind == "delta" and isinstance(event.get("text"), str):
                                 yield event
                             elif kind == "done" and isinstance(event.get("result"), dict):
@@ -83,9 +193,10 @@ class EngineClient:
             except httpx.RequestError as exc:
                 raise HTTPException(502, "Model engine stream unavailable") from exc
 
-    async def generate(self, model: str, payload: dict) -> dict:
+    async def _generate(self, model: str, payload: dict, *, stats, started) -> dict:
         route = self.route(model)
         async with self.slots:
+            stats["queue_ms"] = round((time.perf_counter() - started) * 1000, 3)
             try:
                 response = await self.client.post(
                     f"{route.url}/internal/generate", json=payload, headers=self.headers(route)
@@ -97,7 +208,16 @@ class EngineClient:
         if response.is_error:
             # Do not expose upstream bodies: they may contain prompts or local paths.
             status = response.status_code if response.status_code in {400, 413, 422, 429} else 502
-            raise HTTPException(status, f"Model engine returned HTTP {response.status_code}")
+            telemetry = {}
+            try:
+                error = response.json()
+                if isinstance(error, dict):
+                    telemetry = diagnostics(error.get("diagnostics"))
+            except ValueError:
+                pass
+            raise DiagnosticError(
+                status, f"Model engine returned HTTP {response.status_code}", telemetry
+            )
         try:
             result = response.json()
             if not isinstance(result, dict):

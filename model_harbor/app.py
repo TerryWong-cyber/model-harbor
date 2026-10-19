@@ -1,5 +1,6 @@
 import asyncio
 import hmac
+import logging
 import time
 from contextlib import asynccontextmanager
 from uuid import uuid4
@@ -13,6 +14,14 @@ from .chat import complete
 from .config import Settings
 from .engine import EngineClient
 from .images import load_image
+from .observability import (
+    RequestLoggingMiddleware,
+    configure_logging,
+    error_fields,
+    event,
+    mark_failed,
+    request_context,
+)
 from .schemas import BatchRequest, ChatRequest, ResponsesRequest, TranslateRequest
 
 
@@ -76,6 +85,7 @@ def parse_metrics(text: str) -> dict:
 
 def create_app(settings: Settings | None = None, *, transport=None) -> FastAPI:
     settings = settings or Settings()
+    configure_logging()
 
     @asynccontextmanager
     async def lifespan(app):
@@ -106,7 +116,8 @@ def create_app(settings: Settings | None = None, *, transport=None) -> FastAPI:
             allow_origins=settings.cors_origins,
             allow_credentials=False,
             allow_methods=["GET", "POST", "DELETE"],
-            allow_headers=["Authorization", "Content-Type"],
+            allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
+            expose_headers=["X-Request-ID"],
         )
 
     async def authenticate(request: Request):
@@ -117,11 +128,22 @@ def create_app(settings: Settings | None = None, *, transport=None) -> FastAPI:
         if scheme.lower() != "bearer" or not valid:
             raise HTTPException(401, "Invalid API key", headers={"WWW-Authenticate": "Bearer"})
 
-    @app.middleware("http")
-    async def request_id(request, call_next):
-        response = await call_next(request)
-        response.headers["X-Request-ID"] = uuid4().hex
-        return response
+    app.add_middleware(RequestLoggingMiddleware, service="gateway")
+
+    @app.exception_handler(HTTPException)
+    async def inference_http_error(request: Request, exc):
+        if request.method == "POST" and not request.url.path.startswith("/admin/"):
+            mark_failed(exc)
+            context = request_context.get() or {}
+            event(
+                "inference_http_error",
+                level=logging.ERROR,
+                path=request.url.path,
+                **{**context.get("telemetry", {}), **error_fields(exc)},
+            )
+        return JSONResponse(
+            {"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers
+        )
 
     @app.get("/health/live", tags=["health"])
     async def live():

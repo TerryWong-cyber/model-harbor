@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 from typing import Literal
 
@@ -25,6 +26,7 @@ class EngineSpec(BaseModel):
     enable_prefix_caching: bool = True
     max_images_per_prompt: int = Field(10, ge=0)
     processor_mode: Literal["auto", "processor", "tokenizer"] = "auto"
+    model_family: Literal["auto", "qwen", "gemma4"] = "auto"
     startup_timeout_seconds: float = Field(900, gt=0)
 
     @model_validator(mode="after")
@@ -63,3 +65,18 @@ class EngineSpec(BaseModel):
         if self.max_num_batched_tokens is not None:
             args["max_num_batched_tokens"] = self.max_num_batched_tokens
         return args
+
+    def resolve_model_family(self) -> str:
+        if self.model_family != "auto":
+            return self.model_family
+        config_path = Path(self.model_path) / "config.json"
+        if not config_path.is_file():
+            return "qwen"
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        architectures = config.get("architectures") or []
+        if config.get("model_type") in {"gemma4", "gemma4_text"} or any(
+            isinstance(architecture, str) and architecture.startswith("Gemma4")
+            for architecture in architectures
+        ):
+            return "gemma4"
+        return "qwen"

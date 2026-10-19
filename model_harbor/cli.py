@@ -18,6 +18,7 @@ def build_parser():
     engine.add_argument("--config-json", help=argparse.SUPPRESS)
     engine.add_argument("--name", default="qwen-local")
     engine.add_argument("--model-path")
+    engine.add_argument("--model-family", choices=["auto", "qwen", "gemma4"], default="auto")
     engine.add_argument("--host", choices=["127.0.0.1", "0.0.0.0"], default="127.0.0.1")
     engine.add_argument("--port", type=int, default=5058)
     engine.add_argument("--gpu-id", default="0")

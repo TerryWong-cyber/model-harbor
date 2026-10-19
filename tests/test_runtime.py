@@ -108,7 +108,8 @@ def test_cancelled_runtime_aborts_generation(tmp_path):
     asyncio.run(run())
 
 
-def test_runtime_imports_are_lazy_and_args_are_forwarded(tmp_path, monkeypatch):
+@pytest.mark.parametrize("family,images", [("qwen", 10), ("gemma4", 10), ("gemma4", 0)])
+def test_runtime_imports_are_lazy_and_args_are_forwarded(tmp_path, monkeypatch, family, images):
     captured = {}
 
     class Processor:
@@ -135,7 +136,15 @@ def test_runtime_imports_are_lazy_and_args_are_forwarded(tmp_path, monkeypatch):
         ),
     )
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "9")
-    runtime = VLLMRuntime(spec(tmp_path, gpu_id="2", quantization="fp8"))
+    runtime = VLLMRuntime(
+        spec(
+            tmp_path,
+            gpu_id="2",
+            quantization="fp8",
+            model_family=family,
+            max_images_per_prompt=images,
+        )
+    )
 
     async def run():
         await runtime.start()
@@ -145,6 +154,10 @@ def test_runtime_imports_are_lazy_and_args_are_forwarded(tmp_path, monkeypatch):
     assert captured["gpu"] == "2"
     assert captured["quantization"] == "fp8"
     assert captured["closed"]
+    if family == "gemma4":
+        assert captured["limit_mm_per_prompt"] == {"image": images, "video": 0, "audio": 0}
+    else:
+        assert captured["limit_mm_per_prompt"] == {"image": images}
 
 
 def test_engine_http_protocol_and_auth(tmp_path):

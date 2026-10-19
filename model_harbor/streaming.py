@@ -1,4 +1,4 @@
-"""Incremental Qwen markup parsing and public SSE encoders."""
+"""Incremental model markup parsing and public SSE encoders."""
 
 import json
 import time
@@ -11,6 +11,8 @@ from fastapi.responses import StreamingResponse
 from starlette.background import BackgroundTask
 
 from .chat import format_completion, prepare
+from .observability import log_stream_failure, request_context
+from .runtime.gemma import GemmaIncrementalParser
 from .runtime.parsing import parse_qwen_tool_calls
 
 
@@ -89,7 +91,17 @@ def sse(value, event=None):
 
 
 async def decoded_events(body, engine, prepared, upstream, first):
-    parser = IncrementalParser(prepared.enabled)
+    family = first.get("model_family", "qwen")
+    reasoning_in_prompt = first.get("reasoning_in_prompt", False)
+    if family not in {"qwen", "gemma4"} or not isinstance(reasoning_in_prompt, bool):
+        raise HTTPException(502, "Invalid engine model protocol")
+    if reasoning_in_prompt and not prepared.enabled:
+        raise HTTPException(502, "Unexpected model reasoning")
+    parser = (
+        GemmaIncrementalParser(prepared.enabled, reasoning_in_prompt)
+        if family == "gemma4"
+        else IncrementalParser(prepared.enabled)
+    )
     offered = {tool["function"]["name"] for tool in prepared.tools}
     tool_index = 0
     seen_text, seen_calls = "", []
@@ -126,6 +138,11 @@ async def decoded_events(body, engine, prepared, upstream, first):
     async with aclosing(upstream):
         event = first
         while True:
+            if (
+                event.get("model_family", "qwen") != family
+                or event.get("reasoning_in_prompt", False) != reasoning_in_prompt
+            ):
+                raise HTTPException(502, "Engine changed model protocol during generation")
             if event["type"] == "delta":
                 for delta in convert(parser.feed(event["text"])):
                     yield {"delta": delta}
@@ -165,6 +182,7 @@ def stream_error(exc):
         "message": exc.detail if isinstance(exc, HTTPException) else "Model stream failed",
         "type": "server_error",
         "code": "stream_error",
+        "request_id": (request_context.get() or {}).get("request_id"),
     }
 
 
@@ -196,6 +214,7 @@ async def chat_response(body, engine):
                             usage.update(choices=[], usage=result["usage"])
                             yield sse(usage)
         except Exception as exc:
+            log_stream_failure(exc, model=prepared.model, endpoint="/v1/chat/completions")
             yield sse({"error": stream_error(exc)})
         finally:
             with anyio.CancelScope(shield=True):
@@ -281,6 +300,7 @@ async def responses_response(body, engine):
                             response=response,
                         )
         except Exception as exc:
+            log_stream_failure(exc, model=prepared.model, endpoint="/v1/responses")
             response.update(status="failed", error=stream_error(exc))
             yield emit("response.failed", response=response)
         finally:

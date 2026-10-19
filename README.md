@@ -14,11 +14,11 @@ Model Harbor 网关 :5057
         /internal/generate /internal/generate_stream
 ```
 
-普通网关不需要安装 GPU 依赖；运行模型的环境需要兼容的 Linux、GPU、CUDA 和 vLLM。模型权重不包含在仓库内。当前内部适配器支持 Qwen 风格的聊天模板、thinking 和工具标记；不会自动适配任意模型的专有输出格式。
+普通网关不需要安装 GPU 依赖；运行模型的环境需要兼容的 Linux、GPU、CUDA 和 vLLM。模型权重不包含在仓库内。当前内部适配器支持 Qwen 和 Gemma 4 的聊天模板、thinking 和工具标记；不会自动适配任意模型的专有输出格式。
 
 ## 安装与启动网关
 
-Python 3.11+，在项目根目录执行：
+Python 3.10+，在项目根目录执行：
 
 ```bash
 python3 -m venv .venv
@@ -38,6 +38,8 @@ pip install -e '.[gpu]'
 
 也可在已有且与 CUDA/模型版本兼容的 vLLM 环境中安装本项目。vLLM/Transformers 的版本需要支持实际模型架构；尤其新模型不能仅凭目录名称判断兼容性。当前 macOS 开发环境只验证了模拟引擎，不代表 GPU 加载已验证。
 
+已有可用的 GPU 环境需要保留依赖版本时，使用 `python -m pip install -e .` 安装本项目即可，无需重新安装 `[gpu]` 或升级 vLLM、PyTorch、Transformers。Python 3.10 的独立环境已用于 CPU 测试；GPU 推理仍需在目标服务器验证。
+
 ## 方式一：命令行启动模型
 
 启动一个独立、前台运行的模型引擎：
@@ -49,6 +51,18 @@ python -m model_harbor engine \
   --port 5058 \
   --gpu-id 0 \
   --gpu-util 0.9 \
+  --max-model-len 64000
+```
+
+```bash
+CUDA_DEVICE_ORDER=PCI_BUS_ID \
+VLLM_USE_DEEP_GEMM=0 \
+python -m model_harbor engine \
+  --name qwen3.8-27b-fp8 \
+  --model-path /data2/qwen3.8-27-fp8 \
+  --port 5060 \
+  --gpu-id 3 \
+  --gpu-util 0.5 \
   --max-model-len 64000
 ```
 
@@ -70,6 +84,7 @@ model-harbor engine \
 | --- | --- |
 | `--name` | `qwen-local`，模型标识 |
 | `--model-path` | 必填，本机模型目录；不接受自动下载的模型仓库 ID |
+| `--model-family` | `auto`，根据权重 `config.json` 识别 Gemma 4，其他情况沿用 Qwen；可显式指定 `qwen` 或 `gemma4` |
 | `--host` / `--port` | `127.0.0.1` / `5058` |
 | `--gpu-id` | `0`，多 GPU 用逗号分隔；也支持 GPU UUID |
 | `--gpu-util` | `0.9` |
@@ -94,6 +109,42 @@ HARBOR_DEFAULT_MODEL=qwen-local
 ```
 
 内部接口默认只监听本机。跨机器部署时可通过 `HARBOR_ENGINE_TOKEN` 设置内部 Bearer 密钥，并在网关对应路由中添加 `"api_key":"相同密钥"`，随后才按需开放引擎地址。不要把未鉴权的引擎端口直接暴露给外部调用方。
+
+### Gemma 4 26B-A4B
+
+模型仓库为 `google/gemma-4-26B-A4B-it`，需要先将完整权重、配置及聊天模板下载到服务器本地目录。vLLM 0.24.0 已包含该架构，NVIDIA 依赖为 PyTorch 2.11.0、Transformers >=5.5.3；已有的 vLLM 0.24.0 / PyTorch 2.11.0 / Transformers 5.13.0 环境可以作为部署基线，无需因接入本项目升级这组版本。依据：[vLLM 模型注册](https://github.com/vllm-project/vllm/blob/v0.24.0/vllm/model_executor/models/registry.py)、[CUDA 依赖](https://github.com/vllm-project/vllm/blob/v0.24.0/requirements/cuda.txt)、[公共依赖](https://github.com/vllm-project/vllm/blob/v0.24.0/requirements/common.txt)。这不代表已经在该服务器完成 GPU 验证。
+
+96GB 单卡可先使用 BF16、32K 上下文和较低并发测试。以下路径及 GPU 编号按实际部署修改，选择空闲 GPU：
+
+```bash
+python -m model_harbor engine \
+  --name gemma4-26b-a4b \
+  --model-family gemma4 \
+  --model-path /data2/gemma-4-26B-A4B-it \
+  --port 5061 --gpu-id 2 \
+  --dtype bfloat16 --gpu-util 0.8 \
+  --max-model-len 32768 --max-num-seqs 16
+```
+
+在网关的 `HARBOR_MODELS` 中保留原模型路由，并添加 `"gemma4-26b-a4b":{"url":"http://127.0.0.1:5061"}`，重启网关后调用：
+
+```dotenv
+HARBOR_MODELS='{"qwen3-8b":{"url":"http://127.0.0.1:5058"},"qwen3.5-9b":{"url":"http://127.0.0.1:5059"},"qwen3.8-27b-fp8":{"url":"http://127.0.0.1:5060"},"qwen3-vl-8b-instruct":{"url":"http://127.0.0.1:5058"},"gemma4-26b-a4b":{"url":"http://127.0.0.1:5061"}}'
+```
+
+`HARBOR_MODELS` 会替换整张静态路由表，因此应在服务器现有配置中追加 Gemma，保留实际使用的路由及密钥。无需给路由增加 `model_family` 字段，协议由引擎流记录携带。CLI 启动不会自动注册路由；管理 API 启动的引擎在就绪后自动注册，无需再添加静态项。只更改路由配置时，独立 CLI 启动的引擎可保持运行并单独重启网关；管理 API 启动的引擎会随网关正常退出而停止。`HARBOR_DEFAULT_MODEL` 可保持原值；希望省略 `model` 时使用 Gemma 才改为 `gemma4-26b-a4b`。
+
+```bash
+curl http://127.0.0.1:5057/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"gemma4-26b-a4b","messages":[{"role":"user","content":"请介绍香港。"}],"enable_thinking":true,"stream":true}'
+```
+
+如果启用了网关 API Key，补充对应的 Authorization 请求头。管理 API 的引擎配置同样接受 `"model_family":"gemma4"`。
+
+Gemma 4 使用独立的 `<|channel>thought` / `<channel|>` 思考解析和 `<|tool_call>call:...<tool_call|>` 工具解析。引擎保留特殊 token，并在流记录中携带模型类型和提示词是否已打开思考通道；新版网关据此解析，旧 Qwen 引擎省略这些字段时仍按原协议处理。接入 Gemma 时需同时更新引擎和网关代码。工具调用会在完整块和参数验证后输出，支持嵌套对象、数组及布尔/数字/null 参数；未闭合的协议块返回错误。图片继续使用 `image_url` 输入；纯文本部署可设 `--processor-mode tokenizer --max-images-per-prompt 0`。
+
+Gemma 引擎显式设置视频和音频输入数量为 0，因为本网关没有对应的输入接口，避免 vLLM 对未使用模态进行 profiling。图片数量沿用 `--max-images-per-prompt`（默认 10）；只需要单图时可设为 1，纯文本时设为 0。首次启动仍包含权重加载、编译、内存 profiling/warmup 及 CUDA Graph 捕获，不能把全部启动耗时视为磁盘读取或 torch.compile 耗时。保留 vLLM 编译缓存可能减少后续编译成本，但 warmup 仍会执行。`--enforce-eager` 可用于对比诊断编译/图捕获的开销，可能降低推理性能，也不能保证消除 profiling 耗时。
 
 ## 方式二：管理 API 启动模型
 
@@ -253,6 +304,54 @@ docker run --rm --network host \
 
 macOS Docker Desktop 应将引擎路由改成 `http://host.docker.internal:5058`，使用 `-p 127.0.0.1:5057:5057`。容器内的 127.0.0.1 指向容器自身。引擎须监听容器可达地址并做好网络访问限制。
 
+## 控制台日志与故障定位
+
+Harbor 应用日志默认输出到 stdout，每条事件一行 JSON，无需日志服务或新增依赖。vLLM/Uvicorn 自身日志维持其现有格式。应用日志不记录提示词、回答、Base64 图片、工具参数或密钥；异常使用受控错误消息和调用栈位置，避免把上游错误正文写入日志。
+
+网关在处理请求之前生成/接受 `X-Request-ID`（1–128 个安全字符），传到引擎并返回给客户端。SSE 错误也带 `request_id`。可指定排查 ID：
+
+```bash
+curl -N http://127.0.0.1:5057/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -H 'X-Request-ID: debug-thinking-001' \
+  -d '{"model":"qwen3.8-27b-fp8","messages":[{"role":"user","content":"你好"}],"stream":true,"max_tokens":4096,"enable_thinking":true}'
+```
+
+启用鉴权时按配置添加 Authorization。网关控制台中的关键事件：
+
+| 事件 / 字段 | 含义 |
+| --- | --- |
+| `engine_request_started` / `engine_request_finished` | 每次模型调用的开始、结束；含模型、目标引擎、stream、thinking、max_tokens |
+| `stream_failed` / `inference_http_error` | SSE 流内失败 / 流开始前或非流式 HTTP 错误，ERROR 级别 |
+| `http_request_finished` | 全部响应体传输结束后的结果，`total_ms` 覆盖整个流生命周期 |
+| `prompt_tokens` / `completion_tokens` / `total_tokens` | 引擎返回的真实 token 数；输出 token 包括 thinking 消耗 |
+| `queue_ms` | 等待网关并发名额的时间 |
+| `upstream_ttft_ms` | 从开始模型调用到网关收到首个原始文本片段，含排队、准备和网络时间；不一定是用户首次看到正文的时间 |
+| `upstream_ms` | 网关模型调用耗时，含排队、传输和流消费；`inference_ms` 来自引擎 |
+| `finish_reason` / `max_tokens` / `output_limit_reached` | 用于判断是否达到本次生成的输出上限 |
+| `usage_available` | 是否取得真实输入输出 token；拿不到时 token 为 null，不按字符数估算 |
+| `received_chars` / `received_chunks` | 网关收到的原始字符/片段计数，仅用于排查流截断，不能当成 token |
+
+例如以下为**示例日志字段**：
+
+```json
+{"event":"engine_request_finished","level":"ERROR","request_id":"debug-thinking-001","model":"qwen3.8-27b-fp8","outcome":"failed","error_code":"invalid_thinking_response","reasoning_parse_status":"missing_end_tag","finish_reason":"length","prompt_tokens":100,"completion_tokens":4096,"max_tokens":4096,"output_limit_reached":true,"usage_available":true,"inference_ms":12345.6}
+```
+
+`missing_end_tag` 表示输出没有 `</think>`，单凭它不能确定是输出预算不足。结合 `finish_reason=length`、输出 token 与 max_tokens 才能判断截断迹象；finish_reason 为 stop 时应继续检查模板、终止条件和模型输出。`max_model_len` 是总上下文容量，与本次 `max_tokens` 不同。必要时在调用中调整 max_tokens，不需要重新加载模型，但必须留足上下文/资源预算。
+
+引擎在校验 thinking/工具输出之前统计 token；解析失败仍通过内部 error 记录传递统计到网关。引擎侧事件包括 `runtime_request_completed`、`runtime_request_failed` 和 `runtime_request_cancelled`，含模型请求 ID、准备时间、首片段时间和栈位置。管理 API 启动的引擎 stdout 被监督器保存到 `.harbor/{id}.log`，可经 `/admin/engines/{id}/logs` 读取；网关自己的调用汇总/错误仍打印在网关控制台。
+
+SSE 返回 HTTP 200 只表示响应头已经发出，最终成功与否看 `outcome`。流中发生错误时，`http_request_finished` 会记录 `http_status=200`、`outcome=failed`，不会将其记为成功推理。断开连接记录 cancelled，并释放并发名额。
+
+### 更新日志功能是否需要重载模型
+
+- **先只更新网关**：同步新代码并重启独立运行的网关，可立刻看到调用成功/失败、耗时、片段数和成功响应的真实 token。旧引擎的通用失败事件缺少错误原因和 token，新网关无法从中恢复这些数据，会显示 `usage_available=false`。
+- **完整失败诊断**：引擎也需要运行新版代码，需在维护时重启该引擎进程、重新加载已有权重，无需重新训练或下载模型。没有对运行中 Python 进程进行代码热替换。
+- **管理 API 启动的模型**：网关退出会停止其管理的子进程，不能把这种部署的“重启网关”当成无模型重载操作。上线前先确认进程启动方式；不建议通过 SIGKILL 绕过清理。
+
+后续 EFK 可采集 stdout JSON 并按 request_id 关联，无需修改业务接口。本改动不主动连接或上报到任何日志服务。
+
 ## 验证与代码组织
 
 ```bash
@@ -265,7 +364,7 @@ python tests/http_smoke.py
 
 常规测试覆盖路由、鉴权、历史兼容、图片限制、累计转增量、thinking/工具标记分片、结构化结果、SSE 错误、断开取消、管理生命周期/超时/身份探测/冲突/文件锁。HTTP smoke 验证实际分段到达、断开传播、并发名额释放，以及真实子进程启动到停止的链路。它们不代表真实 GPU、模型权重或生产部署已经验证。
 
-- `runtime/config.py`、`runtime/server.py`、`runtime/parsing.py`：引擎参数、vLLM 推理服务和 Qwen 解析。
+- `runtime/config.py`、`runtime/server.py`、`runtime/parsing.py`、`runtime/gemma.py`：引擎参数、vLLM 推理服务及 Qwen / Gemma 4 解析。
 - `cli.py`、`__main__.py`：命令行入口。
 - `manager.py`：本机模型子进程监督。
 - `config.py`、`engine.py`：网关配置、引擎客户端与流协议。
