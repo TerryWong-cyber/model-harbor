@@ -18,6 +18,8 @@ def build_parser():
     engine.add_argument("--config-json", help=argparse.SUPPRESS)
     engine.add_argument("--name", default="qwen-local")
     engine.add_argument("--model-path")
+    engine.add_argument("--capability", choices=["chat", "embedding", "rerank"], default="chat")
+    engine.add_argument("--embedding-model", help="Known embedding model name for input formatting")
     engine.add_argument("--model-family", choices=["auto", "qwen", "gemma4"], default="auto")
     engine.add_argument("--host", choices=["127.0.0.1", "0.0.0.0"], default="127.0.0.1")
     engine.add_argument("--port", type=int, default=5058)
@@ -81,6 +83,11 @@ def main(argv=None):
         parser.error(str(exc))
     os.environ["CUDA_VISIBLE_DEVICES"] = spec.gpu_id
     os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    if spec.capability != "chat":
+        from .runtime.pooling import launch_pooling
+
+        launch_pooling(spec)
+        return
     from .runtime.server import create_engine_app
 
     logging.basicConfig(level=logging.INFO)

@@ -9,6 +9,8 @@ class EngineSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:/-]*$")
+    capability: Literal["chat", "embedding", "rerank"] = "chat"
+    embedding_model: str | None = None
     model_path: str = Field(min_length=1, max_length=4096)
     host: Literal["127.0.0.1", "0.0.0.0"] = "127.0.0.1"
     port: int = Field(5058, ge=1, le=65535)

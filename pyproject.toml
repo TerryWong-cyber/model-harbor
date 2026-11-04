@@ -19,6 +19,9 @@ model-harbor = "model_harbor.cli:main"
 [tool.setuptools.packages.find]
 include = ["model_harbor*"]
 
+[tool.setuptools.package-data]
+"model_harbor.runtime" = ["*.jinja"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 

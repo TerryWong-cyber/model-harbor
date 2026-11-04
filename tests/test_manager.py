@@ -52,7 +52,7 @@ def managed(tmp_path, monkeypatch):
     monkeypatch.setattr(module.os, "killpg", killpg)
 
     async def upstream(request):
-        if request.url.path == "/internal/health":
+        if request.url.path in {"/internal/health", "/v1/models"}:
             if not state["ready"]:
                 return httpx.Response(503)
             for process in state["children"].values():
@@ -62,6 +62,15 @@ def managed(tmp_path, monkeypatch):
                     assert (
                         request.headers["Authorization"] == "Bearer " + env["HARBOR_ENGINE_TOKEN"]
                     )
+                    if request.url.path == "/v1/models":
+                        return httpx.Response(
+                            200,
+                            json={
+                                "data": [
+                                    {"id": "wrong" if state["wrong_identity"] else spec["name"]}
+                                ]
+                            },
+                        )
                     return httpx.Response(
                         200,
                         json={
@@ -229,3 +238,25 @@ def test_existing_aliases_get_internal_auth_and_restore(managed):
     client.delete(f"/admin/engines/{engine_id}")
     assert settings.models["qwen3-8b"] is original
     assert settings.models["qwen3-vl-8b-instruct"] is alias
+
+
+def test_managed_pooling_lifecycle(managed):
+    client, state, tmp_path = managed
+    response = start(
+        client, tmp_path, name="embed", capability="embedding", embedding_model="qwen3-embedding-4b"
+    )
+    assert response.status_code == 202
+    engine_id = response.json()["id"]
+    wait_status(client, engine_id, "ready")
+    route = state["settings"].models["embed"]
+    assert route.capability == "embedding"
+    assert route.upstream_model == "embed"
+    assert route.embedding_model == "qwen3-embedding-4b"
+    assert client.delete(f"/admin/engines/{engine_id}").status_code == 200
+    assert "embed" not in state["settings"].models
+
+
+def test_managed_pooling_rejects_unknown_format_model(managed):
+    client, _, tmp_path = managed
+    response = start(client, tmp_path, name="custom", capability="embedding")
+    assert response.status_code == 400

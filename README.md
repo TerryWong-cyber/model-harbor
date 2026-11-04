@@ -204,7 +204,7 @@ API 参数名使用下划线，除 CLI 选项对应参数外，另支持 `startu
 
 | 路径 | 功能 |
 | --- | --- |
-| `GET /v1/models` | 列出配置模型和已就绪的动态模型 |
+| `GET /v1/models` | 列出配置模型和已就绪的动态模型；每项含 `capability`，可用 `?capability=chat`、`embedding` 或 `rerank` 筛选 |
 | `POST /v1/chat/completions` | 聊天、多图、工具调用、thinking、JSON 输出；支持 `stream=true` |
 | `POST /v1/responses` | 无状态 Responses 子集；支持 `stream=true` |
 | `POST /api/qwen_vl/generate_batch` | 旧批量接口，支持 `model`，非流式 |
@@ -372,3 +372,44 @@ python tests/http_smoke.py
 - `app.py`、`schemas.py`、`images.py`：HTTP 接口、请求校验和图片处理。
 
 引擎接口实现参考 [vLLM AsyncLLM 官方文档](https://docs.vllm.ai/en/stable/api/vllm/v1/engine/async_llm/)；AsyncLLMEngine 在当前文档中作为兼容入口保留。本项目未在本机 GPU 实测具体 vLLM 版本。
+
+## Embedding 与 Reranker 迁移
+
+统一网关支持 `/v1/embeddings` 和 `/rerank`、`/v1/rerank`、`/v2/rerank`。模型进程使用 vLLM pooling，按模型独立启动；需要目标 Linux/CUDA 环境安装兼容模型的 vLLM。本地测试使用模拟上游，尚未验证 GPU 加载或实际推理。网关使用现有 `HARBOR_API_KEYS`、并发和请求大小限制；embedding 批次及 rerank 文档数量受 `HARBOR_MAX_BATCH_ITEMS` 限制。
+
+迁移自旧 embedding 服务的格式规则支持 Qwen3-Embedding 8B、4B、0.6B、Qwen3-VL-Embedding-2B（兼容名 `qwen3-embedding-2b`）、EmbeddingGemma-300M 和 BGE-M3。`input_type` 默认 `raw`，也支持 `query` / `document`，以及 `instruction`、`title`。别名和原 Hugging Face ID 可解析到对应的已配置规范模型名；`dimensions`、`encoding_format` 等传给上游，具体支持情况取决于模型和 vLLM。变更格式或模型可能影响已保存向量的兼容性，检索端和索引端应采用一致配置。
+
+### 独立进程与静态路由
+
+先在 GPU 主机启动引擎（路径必须是已有本地目录，按实际模型与硬件调整参数）：
+
+```bash
+model-harbor engine --capability embedding --name qwen3-embedding-4b \
+  --model-path /data3/Qwen3-Embedding-4B --port 5072 --gpu-id 1 \
+  --gpu-util 0.3 --max-model-len 32768 --max-images-per-prompt 0
+
+model-harbor engine --capability rerank --name qwen3-reranker-8b \
+  --model-path /data3/Qwen3-Reranker-8B --port 5081 --gpu-id 1 \
+  --gpu-util 0.4 --max-model-len 8192 --dtype bfloat16 --max-images-per-prompt 0
+```
+
+rerank 启动器沿用原 Qwen3-Reranker 原始权重的分类转换与 prompt 模板；不能将此配置视为任意 reranker 模型的通用适配。独立引擎不会自动注册，需在 `HARBOR_MODELS` **现有路由表**中追加，例如：
+
+```json
+"qwen3-embedding-4b": {"url": "http://127.0.0.1:5072", "capability": "embedding"},
+"qwen3-reranker-8b": {"url": "http://127.0.0.1:5081", "capability": "rerank"}
+```
+
+上述片段须放入完整 JSON 对象，`HARBOR_MODELS` 会替换整张路由表。对于已启用鉴权的外部引擎，路由可设置 `api_key`；若上游的 served model name 与网关名不同，设置 `upstream_model`。自定义 embedding 路由名应另设 `embedding_model` 为上面支持的规范模型名，用于选择输入格式。原网关端口 5070/5080 不会自动启用；客户端需改为 Model Harbor 网关地址和相应模型名。
+
+### 管理 API
+
+启用已有管理配置后，可向 `/admin/engines` 提交与聊天相同的参数，增加 `capability`：
+
+```json
+{"name":"qwen3-embedding-4b","capability":"embedding","model_path":"/data3/Qwen3-Embedding-4B","port":5072,"gpu_id":"0","gpu_memory_utilization":0.8,"max_model_len":32768,"max_images_per_prompt":0}
+```
+
+自定义 embedding 名称需要提供 `embedding_model`；名称无法识别时也会尝试从模型目录推断。reranker 使用 `"capability":"rerank"`，并根据实际 GPU 配置 `dtype` 和长度。管理器以随机内部密钥请求 pooling 的 `/v1/models`，核对 served model name 后注册；聊天引擎仍使用实例 ID 探测。pooling 探测不具备聊天引擎同等的实例 ID 保证，端口检查与绑定之间仍有竞态。pooling 的内部密钥作为 vLLM 命令行参数传入，可能被同机有权限的进程查看；请限制服务器进程查看权限。启动、停止、日志和网关退出行为沿用现有管理 API 的限制。引擎默认仅绑定 loopback；需要远程访问时应配置网络隔离和鉴权。
+
+Rerank 请求支持 `documents` 和旧字段 `texts`，返回 vLLM 的 `results` 与真实 `relevance_score`，`index` 对应原始输入；它沿用较新的 reranker 网关响应格式。更旧的合并服务 `/rerank` 返回的是 `{index, score}` 数组，客户端若依赖该格式需调整。旧合并服务依赖的 `rerank_manager.py` 在给定路径中不存在，未迁移其模拟分数实现。健康检查使用 pooling 的 `/metrics`，它证明端点可访问，不等于实际推理成功。

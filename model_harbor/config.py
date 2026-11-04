@@ -1,3 +1,4 @@
+from typing import Literal
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, model_validator
@@ -7,6 +8,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class ModelRoute(BaseModel):
     url: str
     owned_by: str = "local"
+    capability: Literal["chat", "embedding", "rerank"] = "chat"
+    upstream_model: str | None = None
+    embedding_model: str | None = None
     api_key: str | None = Field(None, repr=False)
 
     @model_validator(mode="after")

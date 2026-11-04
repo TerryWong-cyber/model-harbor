@@ -25,6 +25,12 @@ class EngineClient:
             raise HTTPException(404, f"Unknown model: {model}")
         return route
 
+    def route_for(self, model, capability):
+        route = self.route(model)
+        if route.capability != capability:
+            raise HTTPException(400, f"Model does not support {capability}")
+        return route
+
     @staticmethod
     def headers(route):
         headers = {"Authorization": f"Bearer {route.api_key}"} if route.api_key else {}
@@ -44,7 +50,7 @@ class EngineClient:
             return await anext(iterator)
 
     async def observe(self, model, payload, *, streaming):
-        route = self.route(model)
+        route = self.route_for(model, "chat")
         started = time.perf_counter()
         stats = {
             "prompt_tokens": None,
@@ -232,7 +238,7 @@ class EngineClient:
         route = self.route(model)
         try:
             response = await self.client.get(
-                f"{route.url}/internal/metrics",
+                f"{route.url}/" + ("internal/metrics" if route.capability == "chat" else "metrics"),
                 headers=self.headers(route),
                 timeout=self.settings.health_timeout_seconds,
             )

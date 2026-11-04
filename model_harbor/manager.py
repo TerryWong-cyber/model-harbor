@@ -84,6 +84,19 @@ class ModelManager:
             spec = spec.resolve_path(self.settings.model_roots)
         except (ValueError, OSError) as exc:
             raise HTTPException(400, "Invalid or inaccessible local model path") from exc
+        if spec.capability == "embedding":
+            from .pooling_models import get_model_spec, infer_model_spec
+
+            try:
+                try:
+                    model = get_model_spec(spec.embedding_model or spec.name)
+                except ValueError:
+                    if spec.embedding_model:
+                        raise
+                    model = infer_model_spec(spec.model_path)
+                spec = spec.model_copy(update={"embedding_model": model.name})
+            except ValueError as exc:
+                raise HTTPException(400, "Specify a supported embedding_model") from exc
         if spec.host != "127.0.0.1":
             raise HTTPException(400, "Managed engines must bind to 127.0.0.1")
         if spec.port == self.settings.port:
@@ -96,9 +109,11 @@ class ModelManager:
                     raise HTTPException(409, "Model name or port is already managed")
             url = f"http://127.0.0.1:{spec.port}"
             previous = self.settings.models.get(spec.name)
+            if previous is not None and previous.capability != spec.capability:
+                raise HTTPException(409, "Model name has a different capability")
             if previous is not None and previous.url != url:
                 raise HTTPException(409, "Model name is registered to a different engine URL")
-            # Fail quickly for occupied ports; instance_id checking below protects the bind race.
+            # Fail quickly for occupied ports; startup probes additionally check engine identity.
             ensure_port_available(spec.port)
             engine_id, token = uuid4().hex, secrets.token_urlsafe(32)
             log_path = self.directory / f"{engine_id}.log"
@@ -127,7 +142,9 @@ class ModelManager:
                 except OSError as exc:
                     raise HTTPException(500, "Could not start engine process") from exc
             previous_routes = {
-                name: route for name, route in self.settings.models.items() if route.url == url
+                name: route
+                for name, route in self.settings.models.items()
+                if route.url == url and route.capability == spec.capability
             }
             entry = ManagedEngine(engine_id, spec, process, token, log_path, previous_routes)
             self.engines[engine_id] = entry
@@ -172,22 +189,39 @@ class ModelManager:
                 if entry.status == "starting":
                     try:
                         response = await self.client.get(
-                            f"http://127.0.0.1:{entry.spec.port}/internal/health",
+                            f"http://127.0.0.1:{entry.spec.port}"
+                            + (
+                                "/internal/health"
+                                if entry.spec.capability == "chat"
+                                else "/v1/models"
+                            ),
                             headers={"Authorization": f"Bearer {entry.token}"},
                             timeout=2,
                         )
                         health = response.json() if response.status_code == 200 else {}
-                        if (
+                        chat_ready = (
                             isinstance(health, dict)
                             and health.get("status") == "ready"
                             and health.get("instance_id") == entry.id
-                        ):
+                        )
+                        pooling_ready = (
+                            isinstance(health, dict)
+                            and isinstance(health.get("data"), list)
+                            and any(
+                                isinstance(item, dict) and item.get("id") == entry.spec.name
+                                for item in health["data"]
+                            )
+                        )
+                        if chat_ready if entry.spec.capability == "chat" else pooling_ready:
                             for name in set(entry.previous_routes) | {entry.spec.name}:
                                 previous = entry.previous_routes.get(name)
                                 self.settings.models[name] = ModelRoute(
                                     url=f"http://127.0.0.1:{entry.spec.port}",
                                     api_key=entry.token,
                                     owned_by=previous.owned_by if previous else "local",
+                                    capability=entry.spec.capability,
+                                    upstream_model=entry.spec.name,
+                                    embedding_model=entry.spec.embedding_model,
                                 )
                             entry.status = "ready"
                     except (ValueError, OSError, httpx.HTTPError):

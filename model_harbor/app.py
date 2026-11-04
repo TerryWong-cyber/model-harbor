@@ -3,6 +3,7 @@ import hmac
 import logging
 import time
 from contextlib import asynccontextmanager
+from typing import Literal
 from uuid import uuid4
 
 import httpx
@@ -151,13 +152,24 @@ def create_app(settings: Settings | None = None, *, transport=None) -> FastAPI:
 
     api = APIRouter(dependencies=[Depends(authenticate)])
 
+    from .pooling import add_pooling_routes
+
+    add_pooling_routes(api)
+
     @api.get("/v1/models", tags=["models"])
-    async def models():
+    async def models(capability: Literal["chat", "embedding", "rerank"] | None = None):
         return {
             "object": "list",
             "data": [
-                {"id": name, "object": "model", "created": 0, "owned_by": route.owned_by}
+                {
+                    "id": name,
+                    "object": "model",
+                    "created": 0,
+                    "owned_by": route.owned_by,
+                    "capability": route.capability,
+                }
                 for name, route in settings.models.items()
+                if capability is None or route.capability == capability
             ],
         }
 
