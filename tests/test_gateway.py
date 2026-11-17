@@ -8,7 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from model_harbor.app import create_app, parse_metrics
+from model_harbor.app import create_app
 from model_harbor.config import ModelRoute, Settings
 
 
@@ -233,44 +233,13 @@ def test_timeout_and_bad_engine_response(gateway):
     assert chat(client).status_code == 502
 
 
-def test_batch_and_translation_failure_not_hidden(gateway):
-    client, calls, state = gateway
-    response = client.post("/api/qwen_vl/generate_batch", json={"user_prompt": "describe"})
-    assert response.status_code == 200
-    assert response.json()["responses"] == ["hello"]
-    assert (
-        client.post(
-            "/api/qwen_vl/generate_batch",
-            json={"user_prompt": "describe", "image_base64_list": [image()] * 4},
-        ).status_code
-        == 413
-    )
-    assert client.post(
-        "/api/inference/qwen_translate",
-        json={
-            "translate_prompt": "translate:",
-            "texts_to_translate": ["a", "b"],
-            "batch_size": 2,
-            "model": "alias",
-        },
-    ).json()["responses"] == ["hello", "hello"]
-    assert calls[-1][1]["conversation"][0]["content"] == "translate:b"
-    state["status"] = 500
-    assert (
-        client.post(
-            "/api/inference/qwen_translate",
-            json={"translate_prompt": "translate:", "texts_to_translate": ["a"]},
-        ).status_code
-        == 502
-    )
-
-
-def test_health_and_metrics(gateway):
+def test_removed_legacy_endpoints_and_readiness(gateway):
     client, _, state = gateway
+    assert client.post("/api/qwen_vl/generate_batch", json={}).status_code == 404
+    assert client.post("/api/inference/qwen_translate", json={}).status_code == 404
+    assert client.get("/api/qwen_vl/metrics").status_code == 404
+    assert client.get("/api/qwen_vl/health").status_code == 404
     assert client.get("/health/ready").status_code == 200
-    state["metrics"] = 'vllm:num_requests_waiting{model_name="a"} 21\nvllm:gpu_cache_usage_perc 0.5'
-    assert client.get("/api/qwen_vl/health").status_code == 503
-    assert client.get("/api/qwen_vl/metrics").text == state["metrics"]
     state["metrics_status"] = 500
     assert client.get("/health/ready").status_code == 503
 
@@ -294,16 +263,6 @@ def test_request_body_limit():
     with TestClient(create_app(settings)) as client:
         response = client.post("/v1/chat/completions", content=b"a" * 21)
         assert response.status_code == 413
-
-
-def test_metrics_multiple_workers():
-    values = parse_metrics(
-        'vllm:num_requests_waiting{worker="1"} 12\n'
-        'vllm:num_requests_waiting{worker="2"} 11\n'
-        'vllm:kv_cache_usage_perc{worker="1"} 0.96\n'
-    )
-    assert values["waiting"] == 23
-    assert values["gpu_cache_usage"] == 0.96
 
 
 def test_shared_concurrency_limit():

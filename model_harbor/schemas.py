@@ -91,34 +91,6 @@ class ChatRequest(BaseModel):
         return self
 
 
-class SamplingRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    model: str | None = None
-    max_new_tokens: int = Field(256, ge=1)
-    top_p: float = Field(0.8, gt=0, le=1)
-    temperature: float = Field(0.7, ge=0, le=2)
-
-
-class BatchRequest(SamplingRequest):
-    system_prompt: str | None = "You are a helpful assistant."
-    user_prompt: str = Field(min_length=1)
-    image_base64_list: list[str] | None = None
-
-
-class TranslateRequest(SamplingRequest):
-    translate_prompt: str = Field(min_length=1)
-    texts_to_translate: list[str] = Field(min_length=1)
-    max_new_tokens: int = Field(4096, ge=1)
-    top_k: int = Field(50, ge=-1)
-    temperature: float = Field(0.1, ge=0, le=2)
-    repetition_penalty: float = Field(1.1, gt=0)
-    do_sample: bool = False
-    batch_size: int = Field(1, ge=1)
-    # Retain historical defaults, reject unsupported beam-search settings.
-    num_beams: Literal[1] = 1
-    diversity_penalty: Literal[0.0] = 0.0
-
-
 class ResponsesRequest(BaseModel):
     """Stateless Responses subset; unsupported fields are rejected."""
 

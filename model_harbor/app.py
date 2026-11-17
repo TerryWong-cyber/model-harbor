@@ -1,7 +1,6 @@
 import asyncio
 import hmac
 import logging
-import time
 from contextlib import asynccontextmanager
 from typing import Literal
 from uuid import uuid4
@@ -14,7 +13,6 @@ from fastapi.responses import JSONResponse, Response
 from .chat import complete
 from .config import Settings
 from .engine import EngineClient
-from .images import load_image
 from .observability import (
     RequestLoggingMiddleware,
     configure_logging,
@@ -23,7 +21,7 @@ from .observability import (
     mark_failed,
     request_context,
 )
-from .schemas import BatchRequest, ChatRequest, ResponsesRequest, TranslateRequest
+from .schemas import ChatRequest, ResponsesRequest
 
 
 class BodyLimitMiddleware:
@@ -57,31 +55,6 @@ class BodyLimitMiddleware:
             return await receive()
 
         await self.app(scope, bounded_receive, send)
-
-
-def parse_metrics(text: str) -> dict:
-    values = {"waiting": 0.0, "swapped": 0.0, "gpu_cache_usage": 0.0}
-    names = {
-        "vllm:num_requests_waiting": "waiting",
-        "vllm:num_requests_swapped": "swapped",
-        "vllm:gpu_cache_usage_perc": "gpu_cache_usage",
-        "vllm:kv_cache_usage_perc": "gpu_cache_usage",
-    }
-    for line in text.splitlines():
-        if not line or line.startswith("#"):
-            continue
-        parts = line.split()
-        key = names.get(parts[0].split("{")[0])
-        if key and len(parts) > 1:
-            try:
-                value = float(parts[1])
-            except ValueError:
-                continue
-            # Sum queue sizes across workers; use worst cache utilization.
-            values[key] = (
-                max(values[key], value) if key == "gpu_cache_usage" else values[key] + value
-            )
-    return values
 
 
 def create_app(settings: Settings | None = None, *, transport=None) -> FastAPI:
@@ -253,104 +226,6 @@ def create_app(settings: Settings | None = None, *, transport=None) -> FastAPI:
                 "total_tokens": result["usage"]["total_tokens"],
             },
         }
-
-    async def run_many(engine, model, payloads, width):
-        results = []
-        for offset in range(0, len(payloads), width):
-            # Wait for all started work before propagating errors; never leave orphan tasks.
-            chunk = await asyncio.gather(
-                *(engine.generate(model, payload) for payload in payloads[offset : offset + width]),
-                return_exceptions=True,
-            )
-            for item in chunk:
-                if isinstance(item, BaseException):
-                    raise item
-                results.append(item.get("raw_text", item.get("parsed_text", "")))
-        return results
-
-    def base_payload(body):
-        return {
-            "max_tokens": body.max_new_tokens,
-            "top_p": body.top_p,
-            "temperature": body.temperature,
-            "do_sample": body.temperature > 0,
-            "enable_thinking": False,
-        }
-
-    @api.post("/api/qwen_vl/generate_batch", tags=["legacy"])
-    async def batch(body: BatchRequest, request: Request):
-        started = time.perf_counter()
-        engine = request.app.state.engine
-        model = body.model or settings.default_model
-        engine.route(model)
-        sources = body.image_base64_list or [None]
-        if len(sources) > settings.max_batch_items:
-            raise HTTPException(413, "Too many batch images")
-        payloads, pixels_total = [], 0
-        for encoded in sources:
-            conversation = []
-            if body.system_prompt:
-                conversation.append({"role": "system", "content": body.system_prompt})
-            content = body.user_prompt
-            if encoded is not None:
-                encoded, pixels = await load_image(
-                    "data:image/jpeg;base64," + encoded, settings, engine.client
-                )
-                pixels_total += pixels
-                if pixels_total > settings.max_request_pixels:
-                    raise HTTPException(413, "Images exceed request pixel limit")
-                content = [
-                    {"type": "image", "image_base64": encoded},
-                    {"type": "text", "text": body.user_prompt},
-                ]
-            conversation.append({"role": "user", "content": content})
-            payloads.append({**base_payload(body), "conversation": conversation})
-        results = await run_many(engine, model, payloads, settings.max_concurrency)
-        return {
-            "status": "success",
-            "error": None,
-            "responses": results,
-            "generation_time": time.perf_counter() - started,
-        }
-
-    @api.post("/api/inference/qwen_translate", tags=["legacy"])
-    async def translate(body: TranslateRequest, request: Request):
-        engine = request.app.state.engine
-        model = body.model or settings.default_model
-        engine.route(model)
-        if len(body.texts_to_translate) > settings.max_batch_items:
-            raise HTTPException(413, "Too many translation items")
-        payloads = [
-            {
-                **base_payload(body),
-                "top_k": body.top_k,
-                "do_sample": body.do_sample,
-                "repetition_penalty": body.repetition_penalty,
-                "conversation": [{"role": "user", "content": body.translate_prompt + text}],
-            }
-            for text in body.texts_to_translate
-        ]
-        results = await run_many(
-            engine, model, payloads, min(body.batch_size, settings.max_concurrency)
-        )
-        return {"status": "success", "error": None, "responses": results}
-
-    @api.get("/api/qwen_vl/metrics", tags=["legacy"])
-    async def metrics(request: Request, model: str | None = None):
-        upstream = await request.app.state.engine.metrics(model or settings.default_model)
-        return Response(content=upstream.content, media_type="text/plain")
-
-    @api.get("/api/qwen_vl/health", tags=["legacy"])
-    async def health(request: Request, model: str | None = None):
-        upstream = await request.app.state.engine.metrics(model or settings.default_model)
-        values = parse_metrics(upstream.text)
-        overloaded = (
-            values["waiting"] > 20 or values["swapped"] > 0 or values["gpu_cache_usage"] > 0.95
-        )
-        return JSONResponse(
-            {"status": "overloaded" if overloaded else "healthy", **values},
-            status_code=503 if overloaded else 200,
-        )
 
     @api.get("/health/ready", tags=["health"])
     async def ready(request: Request):

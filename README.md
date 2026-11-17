@@ -207,10 +207,6 @@ API 参数名使用下划线，除 CLI 选项对应参数外，另支持 `startu
 | `GET /v1/models` | 列出配置模型和已就绪的动态模型；每项含 `capability`，可用 `?capability=chat`、`embedding` 或 `rerank` 筛选 |
 | `POST /v1/chat/completions` | 聊天、多图、工具调用、thinking、JSON 输出；支持 `stream=true` |
 | `POST /v1/responses` | 无状态 Responses 子集；支持 `stream=true` |
-| `POST /api/qwen_vl/generate_batch` | 旧批量接口，支持 `model`，非流式 |
-| `POST /api/inference/qwen_translate` | 旧翻译接口，支持 `model`，非流式 |
-| `GET /api/qwen_vl/metrics?model=...` | 指定模型的引擎指标 |
-| `GET /api/qwen_vl/health?model=...` | 指标可达及过载阈值检查 |
 | `GET /health/live` | 网关存活 |
 | `GET /health/ready` | 所有已注册引擎的指标可达性，无模型时为 503 |
 
@@ -256,7 +252,7 @@ curl -N http://127.0.0.1:5057/v1/responses \
 
 此子集不支持存储、previous_response_id、工具调用、thinking 开关或后台任务；`store=true` 和未支持字段被拒绝。工具调用与 thinking 请使用聊天接口。
 
-### 输入与旧接口
+### 输入与迁移
 
 图片使用 `{"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}`。保持 RGB/JPEG 转换、小尺寸补白、字节与源像素总额限制，不改变模型自身缩放策略。远程图片仅允许显式可信主机，禁止重定向；可信名单内的主机和 DNS 需要由部署方信任。
 
@@ -264,9 +260,7 @@ curl -N http://127.0.0.1:5057/v1/responses \
 
 thinking 优先级：顶层 `enable_thinking` → 顶层 `chat_template_kwargs` → 嵌套 `extra_body.chat_template_kwargs` → `extra_body.enable_thinking` → false。
 
-旧接口迁移差异：原批量与翻译固定走 5060，现在统一按 `model` 路由；省略时用 `HARBOR_DEFAULT_MODEL`。要保持原行为，传 `"model":"qwen3.8-27b-fp8"`。保留该历史模型名作为路由标识，不代表已核验实际加载模型的版本。
-
-批量按输入顺序返回，任一子任务失败会使整个 HTTP 请求失败，不再返回成功空字符串；已经完成的推理不会回滚，重试会重复执行。翻译 `batch_size` 生效且受全局并发限制；保留 num_beams=1/diversity_penalty=0，拒绝其他未实现的 beam-search 值。无消息不再自动填 Hello，旧聊天 `prompt` 字段请改为 messages。
+旧的 `/api/qwen_vl/generate_batch`、`/api/inference/qwen_translate`、`/api/qwen_vl/metrics` 和 `/api/qwen_vl/health` 已移除。调用方应使用 `/v1/chat/completions`，自行管理批量并发、输入顺序和翻译提示词。示例：`{"model":"gemma4-26b-a4b","messages":[{"role":"user","content":"Translate: Hello"}],"enable_thinking":false,"stream":false}`。先迁移所有调用方，再部署此版本；`/health/ready` 仅检查可达性，不包含旧接口的过载阈值。
 
 ## 环境配置
 
@@ -362,7 +356,7 @@ ruff format --check .
 python tests/http_smoke.py
 ```
 
-常规测试覆盖路由、鉴权、历史兼容、图片限制、累计转增量、thinking/工具标记分片、结构化结果、SSE 错误、断开取消、管理生命周期/超时/身份探测/冲突/文件锁。HTTP smoke 验证实际分段到达、断开传播、并发名额释放，以及真实子进程启动到停止的链路。它们不代表真实 GPU、模型权重或生产部署已经验证。
+常规测试覆盖路由、鉴权、图片限制、累计转增量、thinking/工具标记分片、结构化结果、SSE 错误、断开取消、管理生命周期/超时/身份探测/冲突/文件锁。HTTP smoke 验证实际分段到达、断开传播、并发名额释放，以及真实子进程启动到停止的链路。它们不代表真实 GPU、模型权重或生产部署已经验证。
 
 - `runtime/config.py`、`runtime/server.py`、`runtime/parsing.py`、`runtime/gemma.py`：引擎参数、vLLM 推理服务及 Qwen / Gemma 4 解析。
 - `cli.py`、`__main__.py`：命令行入口。
