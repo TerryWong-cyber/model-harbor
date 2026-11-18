@@ -260,3 +260,14 @@ def test_managed_pooling_rejects_unknown_format_model(managed):
     client, _, tmp_path = managed
     response = start(client, tmp_path, name="custom", capability="embedding")
     assert response.status_code == 400
+
+
+def test_decision_manager_identity_registration_and_stop(managed):
+    client, state, tmp_path = managed
+    response = start(client, tmp_path, capability="decision", trust_remote_code=True)
+    assert response.status_code == 202
+    engine_id = response.json()["id"]
+    wait_status(client, engine_id, "ready")
+    assert state["settings"].models["managed"].capability == "decision"
+    assert client.delete(f"/admin/engines/{engine_id}").status_code == 200
+    assert "managed" not in state["settings"].models

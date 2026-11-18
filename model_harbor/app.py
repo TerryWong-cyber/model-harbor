@@ -125,12 +125,14 @@ def create_app(settings: Settings | None = None, *, transport=None) -> FastAPI:
 
     api = APIRouter(dependencies=[Depends(authenticate)])
 
+    from .decision import add_decision_routes
     from .pooling import add_pooling_routes
 
     add_pooling_routes(api)
+    add_decision_routes(api)
 
     @api.get("/v1/models", tags=["models"])
-    async def models(capability: Literal["chat", "embedding", "rerank"] | None = None):
+    async def models(capability: Literal["chat", "embedding", "rerank", "decision"] | None = None):
         return {
             "object": "list",
             "data": [

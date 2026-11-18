@@ -238,7 +238,8 @@ class EngineClient:
         route = self.route(model)
         try:
             response = await self.client.get(
-                f"{route.url}/" + ("internal/metrics" if route.capability == "chat" else "metrics"),
+                f"{route.url}/"
+                + ("internal/metrics" if route.capability in {"chat", "decision"} else "metrics"),
                 headers=self.headers(route),
                 timeout=self.settings.health_timeout_seconds,
             )

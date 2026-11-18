@@ -14,15 +14,17 @@ def build_parser():
     gateway = commands.add_parser("serve", help="Start the MaaS gateway")
     gateway.add_argument("--host", default=None)
     gateway.add_argument("--port", type=int, default=None)
-    engine = commands.add_parser("engine", help="Start one foreground vLLM engine")
+    engine = commands.add_parser("engine", help="Start one foreground model engine")
     engine.add_argument("--config-json", help=argparse.SUPPRESS)
     engine.add_argument("--name", default="qwen-local")
     engine.add_argument("--model-path")
-    engine.add_argument("--capability", choices=["chat", "embedding", "rerank"], default="chat")
+    engine.add_argument(
+        "--capability", choices=["chat", "embedding", "rerank", "decision"], default="chat"
+    )
     engine.add_argument("--embedding-model", help="Known embedding model name for input formatting")
     engine.add_argument("--model-family", choices=["auto", "qwen", "gemma4"], default="auto")
     engine.add_argument("--host", choices=["127.0.0.1", "0.0.0.0"], default="127.0.0.1")
-    engine.add_argument("--port", type=int, default=5058)
+    engine.add_argument("--port", type=int, help="Default: 5091 for decision, 5058 otherwise")
     engine.add_argument("--gpu-id", default="0")
     engine.add_argument(
         "--gpu-util",
@@ -72,6 +74,8 @@ def main(argv=None):
     data = vars(args).copy()
     data.pop("command")
     config = data.pop("config_json")
+    if data.get("port") is None:
+        data.pop("port", None)
     if config:
         try:
             data = json.loads(config)
@@ -83,6 +87,11 @@ def main(argv=None):
         parser.error(str(exc))
     os.environ["CUDA_VISIBLE_DEVICES"] = spec.gpu_id
     os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    if spec.capability == "decision":
+        from .runtime.decision import create_decision_app
+
+        uvicorn.run(create_decision_app(spec), host=spec.host, port=spec.port)
+        return
     if spec.capability != "chat":
         from .runtime.pooling import launch_pooling
 

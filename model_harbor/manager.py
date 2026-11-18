@@ -192,7 +192,7 @@ class ModelManager:
                             f"http://127.0.0.1:{entry.spec.port}"
                             + (
                                 "/internal/health"
-                                if entry.spec.capability == "chat"
+                                if entry.spec.capability in {"chat", "decision"}
                                 else "/v1/models"
                             ),
                             headers={"Authorization": f"Bearer {entry.token}"},
@@ -212,7 +212,11 @@ class ModelManager:
                                 for item in health["data"]
                             )
                         )
-                        if chat_ready if entry.spec.capability == "chat" else pooling_ready:
+                        if (
+                            chat_ready
+                            if entry.spec.capability in {"chat", "decision"}
+                            else pooling_ready
+                        ):
                             for name in set(entry.previous_routes) | {entry.spec.name}:
                                 previous = entry.previous_routes.get(name)
                                 self.settings.models[name] = ModelRoute(

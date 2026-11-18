@@ -407,3 +407,69 @@ rerank 启动器沿用原 Qwen3-Reranker 原始权重的分类转换与 prompt �
 自定义 embedding 名称需要提供 `embedding_model`；名称无法识别时也会尝试从模型目录推断。reranker 使用 `"capability":"rerank"`，并根据实际 GPU 配置 `dtype` 和长度。管理器以随机内部密钥请求 pooling 的 `/v1/models`，核对 served model name 后注册；聊天引擎仍使用实例 ID 探测。pooling 探测不具备聊天引擎同等的实例 ID 保证，端口检查与绑定之间仍有竞态。pooling 的内部密钥作为 vLLM 命令行参数传入，可能被同机有权限的进程查看；请限制服务器进程查看权限。启动、停止、日志和网关退出行为沿用现有管理 API 的限制。引擎默认仅绑定 loopback；需要远程访问时应配置网络隔离和鉴权。
 
 Rerank 请求支持 `documents` 和旧字段 `texts`，返回 vLLM 的 `results` 与真实 `relevance_score`，`index` 对应原始输入；它沿用较新的 reranker 网关响应格式。更旧的合并服务 `/rerank` 返回的是 `{index, score}` 数组，客户端若依赖该格式需调整。旧合并服务依赖的 `rerank_manager.py` 在给定路径中不存在，未迁移其模拟分数实现。健康检查使用 pooling 的 `/metrics`，它证明端点可访问，不等于实际推理成功。
+
+## LiquidAI d1-2B 决策引擎
+
+`d1-2b` 使用独立 Transformers 进程，提供 `POST /v1/systemone`。网关按 `capability: decision` 路由，复用推理鉴权、并发限制、请求体限制、图片校验、健康检查和进程管理。模型通过 `AutoModel.from_pretrained(..., trust_remote_code=True)` 加载并调用 `system_one(state, questions, media=...)`，用法依据 [LiquidAI 模型卡](https://huggingface.co/LiquidAI/d1-2B#inference)。
+
+服务器已提供的 `ocr_minicpm` 环境包含 Python 3.12、PyTorch 2.13.0+cu130、torchvision 0.28.0+cu130、Transformers 5.21.0，满足官方 Transformers >=5.19 的版本门槛。实际 GPU 加载和推理需在服务器确认。模型目录 `/data3/LiquidAI-d1-2B` 必须包含权重、config、tokenizer、校准文件及模型仓库的 Python 自定义代码，加载使用本地目录。
+
+在服务器项目根目录执行，`--gpu-id 0` 按实际空闲 GPU 修改。决策引擎默认端口为 5091，省略 `--port` 时也使用此端口。
+
+```bash
+conda activate ocr_minicpm
+python -m pip install -e .
+python -m model_harbor engine \
+  --name d1-2b --capability decision \
+  --model-path /data3/LiquidAI-d1-2B \
+  --port 5091 --gpu-id 0 \
+  --dtype bfloat16 --trust-remote-code
+```
+
+项目提供 `.[decision]` 可选依赖供新环境安装。上述已有环境使用 `pip install -e .` 安装网关依赖和项目入口即可。
+
+在服务器网关的 `HARBOR_MODELS` JSON 中追加以下条目，然后重启网关以读取路由配置。本地 `.env` 和 `.env.example` 已加入此条目。
+
+```json
+"d1-2b": {"url": "http://127.0.0.1:5091", "capability": "decision"}
+```
+
+已有 `HARBOR_MODELS` 中应包含全部实际使用的路由。若引擎和网关分布在不同主机，将 URL 改成网关可达的引擎地址。引擎支持 `HARBOR_ENGINE_TOKEN`，网关对应路由的 `api_key` 填写相同值。
+
+通过网关调用，`YOUR_HARBOR_API_KEY` 替换为实际推理密钥，未启用鉴权时省略 Authorization 行。
+
+```bash
+curl http://127.0.0.1:5057/v1/systemone \
+  -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer YOUR_HARBOR_API_KEY' \
+  -d '{
+    "model": "d1-2b",
+    "state": "账单扣了两次，请退回其中一笔。",
+    "questions": {
+      "refund": {"type": "noul", "instructions": "用户是否要求退款？"},
+      "team": {
+        "type": "choice", "instructions": "应该分配给哪个团队？",
+        "criteria": {"billing": "账单及退款", "technical": "技术故障"}
+      }
+    }
+  }'
+```
+
+返回模型的 `answers`、`usage`、网关模型名 `model` 和 `timing`。`timing.inference_ms` 是引擎调用 `system_one()` 的耗时，从拿到引擎执行锁后开始计时。`timing.gateway_ms` 从网关准备好请求后开始计时，包含等待网关并发名额、引擎处理和 HTTP 往返。两者单位均为毫秒。旧引擎未提供推理耗时时，`inference_ms` 为 `null`。
+
+`questions` 支持 `noul`、`choice`（含 `multiple`）、`score`、`text`、`number`、`date`、`box`、`boxes`，`criteria`、`range`、`step`、`max` 等问题参数透传给模型。`state` 支持 JSON 值和 `null`。图片使用 `images: ["data:image/png;base64,..."]`，也可使用网关 `HARBOR_IMAGE_ALLOWED_HOSTS` 放行的图片 URL。每次最多 256 个问题，并受网关 `HARBOR_MAX_BATCH_ITEMS` 限制。本次接口支持文本及图片输入，视频输入和流式响应尚未接入。
+
+决策引擎采用单卡、单模型实例串行推理，同一次请求中的问题由模型一起处理。dtype 默认 `bfloat16`，支持显式 `float16` 或 `float32`。通用 CLI 中的 vLLM 参数（`--gpu-util`、`--max-model-len`、`--max-num-seqs`、`--max-num-batched-tokens`、prefix caching 和 eager 开关）不作用于此 Transformers 引擎，输入长度由模型处理，显存用量随输入长度、图片和问题数量变化。当前拒绝量化及多 GPU 配置。客户端断开后，正在执行的 GPU 调用会完成并释放锁。
+
+管理 API 同样接受 `capability: decision`，启动后的实例 ID 探测、路由注册、日志读取和停止流程沿用聊天引擎。管理进程使用网关的 Python 解释器，因此管理 d1-2B 时应从 `ocr_minicpm` 启动网关，并将 `/data3` 加入已配置的 `HARBOR_MODEL_ROOTS`。独立 CLI 方式允许网关和 d1 引擎分别使用各自环境。
+
+```json
+{
+  "name": "d1-2b", "capability": "decision",
+  "model_path": "/data3/LiquidAI-d1-2B",
+  "port": 5091, "gpu_id": "0",
+  "dtype": "bfloat16", "trust_remote_code": true
+}
+```
+
+将上述请求体提交到现有 `POST /admin/engines`，使用管理密钥。`GET /v1/models?capability=decision` 可筛选决策模型。单独引擎的 `/internal/health` 在加载完成后返回 ready。CPU 测试覆盖协议、鉴权、图片处理、CLI 分流、模拟模型加载和管理生命周期，服务器 GPU 推理仍待验证。

@@ -1,5 +1,6 @@
 """Public embedding and reranking request adapters."""
 
+import time
 from typing import Any, Literal
 
 import httpx
@@ -7,6 +8,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
+from .observability import diagnostics
 from .pooling_models import format_embedding_input, get_model_spec
 
 
@@ -46,7 +48,8 @@ def resolve_route(engine, requested, capability):
     return canonical, engine.route_for(canonical, capability)
 
 
-async def forward(engine, route, path, payload, requested):
+async def forward(engine, route, path, payload, requested, *, include_timing=False):
+    started = time.perf_counter()
     try:
         async with engine.slots:
             response = await engine.client.post(
@@ -62,6 +65,11 @@ async def forward(engine, route, path, payload, requested):
         raise HTTPException(502, "Invalid model engine response") from exc
     if response.is_success and isinstance(content, dict):
         content["model"] = requested
+        if include_timing:
+            content["timing"] = {
+                "inference_ms": diagnostics(content.get("timing")).get("inference_ms"),
+                "gateway_ms": (time.perf_counter() - started) * 1000,
+            }
     if response.is_error and response.status_code not in {400, 413, 422, 429}:
         raise HTTPException(502, f"Model engine returned HTTP {response.status_code}")
     return JSONResponse(content, status_code=response.status_code)

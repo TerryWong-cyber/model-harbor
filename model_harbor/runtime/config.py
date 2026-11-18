@@ -9,7 +9,7 @@ class EngineSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:/-]*$")
-    capability: Literal["chat", "embedding", "rerank"] = "chat"
+    capability: Literal["chat", "embedding", "rerank", "decision"] = "chat"
     embedding_model: str | None = None
     model_path: str = Field(min_length=1, max_length=4096)
     host: Literal["127.0.0.1", "0.0.0.0"] = "127.0.0.1"
@@ -31,10 +31,24 @@ class EngineSpec(BaseModel):
     model_family: Literal["auto", "qwen", "gemma4"] = "auto"
     startup_timeout_seconds: float = Field(900, gt=0)
 
+    @model_validator(mode="before")
+    @classmethod
+    def decision_default_port(cls, data):
+        if isinstance(data, dict) and data.get("capability") == "decision" and "port" not in data:
+            return {**data, "port": 5091}
+        return data
+
     @model_validator(mode="after")
     def validate_parallelism(self):
         if self.tensor_parallel_size * self.pipeline_parallel_size > len(self.gpu_id.split(",")):
             raise ValueError("Parallel workers exceed the number of visible GPU IDs")
+        if self.capability == "decision":
+            if len(self.gpu_id.split(",")) != 1:
+                raise ValueError("Decision engines require a single GPU")
+            if self.quantization is not None:
+                raise ValueError("Decision engines do not support quantization")
+            if not self.trust_remote_code:
+                raise ValueError("LiquidAI decision engines require trust_remote_code=True")
         return self
 
     def resolve_path(self, roots: list[str] | None = None):
