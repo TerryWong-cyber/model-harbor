@@ -1,6 +1,6 @@
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
 
 class Message(BaseModel):
@@ -103,3 +103,17 @@ class ResponsesRequest(BaseModel):
     top_p: float = Field(1, gt=0, le=1)
     stream: bool = False
     store: Literal[False] = False
+
+
+class DecisionQuestion(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    type: Literal["noul", "choice", "score", "text", "number", "date", "box", "boxes"]
+    instructions: str | dict[str, Any] | list[Any]
+
+
+class DecisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    model: str = "d1-2b"
+    state: JsonValue
+    questions: dict[str, DecisionQuestion] = Field(min_length=1, max_length=256)
+    images: list[str] = Field(default_factory=list)

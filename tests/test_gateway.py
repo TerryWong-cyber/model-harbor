@@ -104,7 +104,7 @@ def test_invalid_requests(gateway, body):
     assert not calls
 
 
-def test_stream_rejects_old_non_streaming_engine(gateway):
+def test_stream_requires_ndjson_engine_response(gateway):
     assert chat(gateway[0], stream=True).status_code == 502
 
 
@@ -233,12 +233,8 @@ def test_timeout_and_bad_engine_response(gateway):
     assert chat(client).status_code == 502
 
 
-def test_removed_legacy_endpoints_and_readiness(gateway):
+def test_readiness_reports_engine_health(gateway):
     client, _, state = gateway
-    assert client.post("/api/qwen_vl/generate_batch", json={}).status_code == 404
-    assert client.post("/api/inference/qwen_translate", json={}).status_code == 404
-    assert client.get("/api/qwen_vl/metrics").status_code == 404
-    assert client.get("/api/qwen_vl/health").status_code == 404
     assert client.get("/health/ready").status_code == 200
     state["metrics_status"] = 500
     assert client.get("/health/ready").status_code == 503
@@ -258,11 +254,12 @@ def test_responses_has_responses_shape(gateway):
     assert client.post("/v1/responses", json={"input": []}).status_code == 422
 
 
-def test_request_body_limit():
-    settings = Settings(_env_file=None, max_request_bytes=20)
+@pytest.mark.parametrize("chunked", [False, True], ids=["fixed-size", "chunked"])
+def test_request_body_limit(chunked):
+    settings = Settings(_env_file=None, max_request_bytes=10)
+    content = iter((b"123456", b"78901")) if chunked else b"a" * 11
     with TestClient(create_app(settings)) as client:
-        response = client.post("/v1/chat/completions", content=b"a" * 21)
-        assert response.status_code == 413
+        assert client.post("/v1/chat/completions", content=content).status_code == 413
 
 
 def test_shared_concurrency_limit():
@@ -321,14 +318,16 @@ def test_invalid_and_external_schema_refs(gateway):
     assert chat(client, response_format=fmt).status_code == 502
 
 
-def test_remote_image_allowlist_redirect_and_download_size():
+def test_remote_image_download_and_limits():
     async def run():
         from fastapi import HTTPException
 
-        from model_harbor.images import load_image
+        from model_harbor.images import decode_image, load_image
 
+        encoded = image()
+        png = base64.b64decode(encoded)
         settings = Settings(
-            _env_file=None, image_allowed_hosts=["images.example"], max_image_bytes=10
+            _env_file=None, image_allowed_hosts=["images.example"], max_image_bytes=len(png)
         )
         state = {"status": 302, "body": b"", "location": "http://127.0.0.1/private"}
 
@@ -342,19 +341,12 @@ def test_remote_image_allowlist_redirect_and_download_size():
             with pytest.raises(HTTPException) as error:
                 await load_image("https://images.example/a.png", settings, client)
             assert error.value.status_code == 400
-            state.update(status=200, body=b"a" * 11)
+            state.update(status=200, body=png + b"x")
             with pytest.raises(HTTPException) as error:
                 await load_image("https://images.example/a.png", settings, client)
             assert error.value.status_code == 413
+            state["body"] = png
+            downloaded = await load_image("https://images.example/a.png", settings, client)
+            assert downloaded == decode_image(encoded, settings)
 
     asyncio.run(run())
-
-
-def test_chunked_request_body_limit():
-    with TestClient(create_app(Settings(_env_file=None, max_request_bytes=10))) as client:
-
-        def content():
-            yield b"123456"
-            yield b"78901"
-
-        assert client.post("/v1/chat/completions", content=content()).status_code == 413

@@ -25,9 +25,9 @@ def payload(**overrides):
     }
 
 
-@pytest.mark.parametrize("engine_timing", [{"timing": {"inference_ms": 12.5}}, {}])
-def test_gateway_decision_auth_routing_images_and_health(engine_timing):
+def test_gateway_decision_auth_routing_images_and_health():
     calls = []
+    engine_timing = {"timing": {"inference_ms": 12.5}}
 
     def upstream(request):
         calls.append(request)
@@ -68,12 +68,16 @@ def test_gateway_decision_auth_routing_images_and_health(engine_timing):
         assert result.json()["model"] == "d1-2b"
         assert result.json()["usage"] == {"input_tokens": 20, "output_tokens": 0}
         timing = result.json()["timing"]
-        assert timing["inference_ms"] == engine_timing.get("timing", {}).get("inference_ms")
+        assert timing["inference_ms"] == 12.5
         assert timing["gateway_ms"] > 0
         sent = json.loads(calls[-1].content)
         assert sent["model"] == "liquid"
         assert sent["state"] == {"text": "请退款"}
         assert sent["images"][0].startswith("data:image/jpeg;base64,")
+        engine_timing.clear()
+        timing = client.post("/v1/systemone", json=payload()).json()["timing"]
+        assert timing["inference_ms"] is None
+        assert timing["gateway_ms"] > 0
         assert client.get("/health/ready").status_code == 200
         assert client.get("/v1/models?capability=decision").json()["data"][0]["id"] == "d1-2b"
         assert (

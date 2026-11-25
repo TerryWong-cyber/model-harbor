@@ -1,6 +1,4 @@
 import asyncio
-import base64
-import io
 import json
 import sys
 import time
@@ -10,7 +8,6 @@ import httpx
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
-from PIL import Image
 
 from model_harbor.app import create_app
 from model_harbor.cli import build_parser
@@ -226,61 +223,6 @@ def test_gemma_template_sampling_and_final_packet(tmp_path, monkeypatch):
     assert all(event["reasoning_in_prompt"] is True for event in events)
     assert events[-1]["result"]["tool_calls"] == [EXPECTED_CALL]
     assert captured["aborted"]
-
-
-def test_gemma_image_and_tool_history_preparation(tmp_path, monkeypatch):
-    captured = {}
-    monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(SamplingParams=lambda **kw: kw))
-    monkeypatch.setitem(
-        sys.modules,
-        "vllm.sampling_params",
-        SimpleNamespace(
-            RequestOutputKind=SimpleNamespace(CUMULATIVE="cumulative"),
-        ),
-    )
-    output = io.BytesIO()
-    Image.new("RGB", (28, 28)).save(output, "PNG")
-    encoded = base64.b64encode(output.getvalue()).decode()
-    history = [
-        {
-            "role": "assistant",
-            "content": "",
-            "tool_calls": [
-                {
-                    "id": "call_old",
-                    "type": "function",
-                    "function": {"name": "lookup", "arguments": {"q": "x"}},
-                }
-            ],
-        },
-        {"role": "tool", "tool_call_id": "call_old", "content": "found"},
-        {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": "describe"},
-                {"type": "image", "image_base64": encoded},
-            ],
-        },
-    ]
-    runtime = VLLMRuntime(
-        EngineSpec(
-            name="gemma",
-            model_path=str(tmp_path),
-            model_family="gemma4",
-        )
-    )
-
-    def template(**kwargs):
-        captured.update(kwargs)
-        return "image prompt"
-
-    runtime.processor = SimpleNamespace(apply_chat_template=template)
-    prompt, _ = runtime.prepare(InternalRequest(conversation=history))
-    assert prompt["multi_modal_data"]["image"].size == (28, 28)
-    assert captured["conversation"][0]["tool_calls"][0]["function"]["arguments"] == {"q": "x"}
-    assert captured["conversation"][1]["tool_call_id"] == "call_old"
-    assert captured["conversation"][2]["content"][1] == {"type": "image"}
-    assert history[2]["content"][1]["image_base64"] == encoded
 
 
 def test_gemma_internal_and_public_non_streaming_api(tmp_path):

@@ -1,26 +1,11 @@
-"""Typed decision requests shared by the gateway and LiquidAI engine."""
-
-from typing import Any, Literal
+"""Public LiquidAI decision endpoint."""
 
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from .images import load_image
-from .pooling import forward
+from .schemas import DecisionQuestion, DecisionRequest
 
-
-class DecisionQuestion(BaseModel):
-    model_config = ConfigDict(extra="allow")
-    type: Literal["noul", "choice", "score", "text", "number", "date", "box", "boxes"]
-    instructions: str | dict[str, Any] | list[Any]
-
-
-class DecisionRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    model: str = "d1-2b"
-    state: JsonValue
-    questions: dict[str, DecisionQuestion] = Field(min_length=1, max_length=256)
-    images: list[str] = Field(default_factory=list)
+__all__ = ["DecisionQuestion", "DecisionRequest", "add_decision_routes"]
 
 
 def add_decision_routes(api: APIRouter):
@@ -42,4 +27,6 @@ def add_decision_routes(api: APIRouter):
             images.append(f"data:image/jpeg;base64,{encoded}")
         payload = body.model_dump()
         payload.update(model=route.upstream_model or body.model, images=images)
-        return await forward(engine, route, "/v1/systemone", payload, body.model, include_timing=True)
+        return await engine.forward(
+            route, "/v1/systemone", payload, body.model, include_timing=True
+        )

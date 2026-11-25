@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import httpx
 import pytest
@@ -114,7 +115,7 @@ def test_pooling_command_template_and_settings(tmp_path):
         "yes",
     ]
     assert cmd[cmd.index("--api-key") + 1] == "internal-secret"
-    assert __import__("pathlib").Path(cmd[cmd.index("--chat-template") + 1]).is_file()
+    assert Path(cmd[cmd.index("--chat-template") + 1]).is_file()
 
 
 def test_model_listing_filters_capabilities(pooling_gateway):

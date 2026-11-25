@@ -66,15 +66,27 @@ NUMBERS = {
     "prepare_ms",
     "ttft_ms",
 }
-CODES = {
-    "invalid_thinking_response",
-    "malformed_tool_call",
-    "engine_error",
-    "upstream_stream_error",
-    "upstream_timeout",
-    "upstream_unavailable",
-    "upstream_stream_truncated",
-    "request_error",
+SAFE_ERROR_CODES = {
+    "Invalid thinking response: missing_end_tag": "invalid_thinking_response",
+    "Invalid thinking response: missing_final_answer": "invalid_thinking_response",
+    "Incomplete model thinking response": "invalid_thinking_response",
+    "Malformed model tool call": "malformed_tool_call",
+    "Model engine timed out": "upstream_timeout",
+    "Model engine stream timed out": "upstream_timeout",
+    "Model engine unavailable": "upstream_unavailable",
+    "Model engine stream unavailable": "upstream_unavailable",
+    "Model engine stream ended before completion": "upstream_stream_truncated",
+    "Model engine streaming failed": "upstream_stream_error",
+    "Engine does not support the streaming protocol": "engine_error",
+    "Engine stream and final result disagree": "engine_error",
+    "Model output does not satisfy the requested JSON format": "engine_error",
+    "Model did not produce the required tool call": "engine_error",
+}
+CODES = set(SAFE_ERROR_CODES.values()) | {"request_error"}
+ALLOWED_DIAGNOSTIC_VALUES = {
+    "finish_reason": {"stop", "length", "abort", "error", "unknown"},
+    "reasoning_parse_status": {"parsed", "disabled", "missing_end_tag", "missing_final_answer"},
+    "error_code": CODES,
 }
 
 
@@ -90,11 +102,7 @@ def diagnostics(value):
         and 0 <= number <= 1e15
         and math.isfinite(number)
     }
-    for key, allowed in {
-        "finish_reason": {"stop", "length", "abort", "error", "unknown"},
-        "reasoning_parse_status": {"parsed", "disabled", "missing_end_tag", "missing_final_answer"},
-        "error_code": CODES,
-    }.items():
+    for key, allowed in ALLOWED_DIAGNOSTIC_VALUES.items():
         if isinstance(value.get(key), str) and value[key] in allowed:
             result[key] = value[key]
     if isinstance(value.get("output_limit_reached"), bool):
@@ -115,56 +123,37 @@ class DiagnosticError(HTTPException):
 def error_fields(exc):
     telemetry = diagnostics(getattr(exc, "diagnostics", {}))
     detail = exc.detail if isinstance(exc, HTTPException) else None
-    safe = {
-        "Invalid thinking response: missing_end_tag": "invalid_thinking_response",
-        "Invalid thinking response: missing_final_answer": "invalid_thinking_response",
-        "Incomplete model thinking response": "invalid_thinking_response",
-        "Malformed model tool call": "malformed_tool_call",
-        "Model engine timed out": "upstream_timeout",
-        "Model engine stream timed out": "upstream_timeout",
-        "Model engine unavailable": "upstream_unavailable",
-        "Model engine stream unavailable": "upstream_unavailable",
-        "Model engine stream ended before completion": "upstream_stream_truncated",
-        "Model engine streaming failed": "upstream_stream_error",
-        "Engine does not support the streaming protocol": "engine_error",
-        "Engine stream and final result disagree": "engine_error",
-        "Model output does not satisfy the requested JSON format": "engine_error",
-        "Model did not produce the required tool call": "engine_error",
-    }
-    code = telemetry.get("error_code", safe.get(detail) if isinstance(detail, str) else None) or (
-        "request_error"
-        if isinstance(exc, HTTPException) and exc.status_code < 500
-        else "engine_error"
-    )
+    status = exc.status_code if isinstance(exc, HTTPException) else 500
+    known_code = SAFE_ERROR_CODES.get(detail) if isinstance(detail, str) else None
+    message = "Inference request failed"
+    if known_code or (
+        isinstance(detail, str)
+        and re.fullmatch(r"Model engine returned HTTP [1-5][0-9]{2}", detail)
+    ):
+        message = detail
     return {
         "error_type": type(exc).__name__,
-        "error_code": code,
-        "error_message": detail
-        if isinstance(detail, str)
-        and (detail in safe or re.fullmatch(r"Model engine returned HTTP [1-5][0-9]{2}", detail))
-        else "Inference request failed",
-        "error_status": exc.status_code if isinstance(exc, HTTPException) else 500,
+        "error_code": known_code or ("request_error" if status < 500 else "engine_error"),
+        "error_message": message,
+        "error_status": status,
         **telemetry,
         "cause_type": type(exc.__cause__).__name__ if exc.__cause__ else None,
     }
 
 
 def mark_failed(exc):
+    fields = error_fields(exc)
     context = request_context.get()
     if context is not None:
         context["outcome"] = "failed"
-        context["error_code"] = error_fields(exc)["error_code"]
+        context["error_code"] = fields["error_code"]
+    return fields
 
 
-def log_stream_failure(exc, *, model, endpoint):
-    mark_failed(exc)
-    event(
-        "stream_failed",
-        level=logging.ERROR,
-        model=model,
-        endpoint=endpoint,
-        **{**((request_context.get() or {}).get("telemetry", {})), **error_fields(exc)},
-    )
+def log_inference_failure(name, exc, **fields):
+    context = request_context.get() or {}
+    failure = {**context.get("telemetry", {}), **mark_failed(exc)}
+    event(name, level=logging.ERROR, **fields, **failure)
 
 
 def stack_frames(exc):
@@ -228,13 +217,13 @@ class RequestLoggingMiddleware:
             context["outcome"] = "cancelled"
             raise
         except Exception as exc:
-            mark_failed(exc)
+            failure = mark_failed(exc)
             if inference:
                 event(
                     "http_request_failed",
                     level=logging.ERROR,
                     path=path,
-                    **error_fields(exc),
+                    **failure,
                     stack=stack_frames(exc),
                 )
             raise

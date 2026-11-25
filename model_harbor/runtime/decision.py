@@ -1,30 +1,27 @@
 """Single-GPU Transformers runtime for LiquidAI's System One API."""
 
 import base64
-import hmac
 import io
 import logging
-import os
 import threading
 import time
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import Response
+from fastapi import HTTPException
 from PIL import Image
 from starlette.concurrency import run_in_threadpool
 
 from ..config import Settings
-from ..decision import DecisionRequest
 from ..images import decode_image
 from ..observability import (
-    RequestLoggingMiddleware,
     configure_logging,
     error_fields,
     event,
     mark_failed,
     stack_frames,
 )
+from ..schemas import DecisionRequest
+from .http import create_internal_app
 
 
 class DecisionRuntime:
@@ -119,8 +116,6 @@ class DecisionRuntime:
 def create_decision_app(spec, *, runtime=None, token=None, instance_id=None):
     configure_logging()
     runtime = runtime or DecisionRuntime(spec)
-    token = token if token is not None else os.environ.get("HARBOR_ENGINE_TOKEN", "")
-    instance_id = instance_id or os.environ.get("HARBOR_ENGINE_INSTANCE_ID", "standalone")
 
     @asynccontextmanager
     async def lifespan(app):
@@ -130,31 +125,14 @@ def create_decision_app(spec, *, runtime=None, token=None, instance_id=None):
         finally:
             await run_in_threadpool(runtime.close)
 
-    async def authenticate(request: Request):
-        if token and not hmac.compare_digest(
-            request.headers.get("authorization", "").encode(), f"Bearer {token}".encode()
-        ):
-            raise HTTPException(401, "Invalid engine token")
-
-    from ..app import BodyLimitMiddleware
-
-    app = FastAPI(
+    app = create_internal_app(
+        spec,
         title="Model Harbor Decision Engine",
+        service="decision-engine",
         lifespan=lifespan,
-        dependencies=[Depends(authenticate)],
+        token=token,
+        instance_id=instance_id,
     )
-    app.add_middleware(BodyLimitMiddleware, limit=96 * 1024 * 1024)
-    app.add_middleware(RequestLoggingMiddleware, service="decision-engine")
-
-    @app.get("/internal/health")
-    async def health():
-        return {"status": "ready", "model": spec.name, "instance_id": instance_id}
-
-    @app.get("/internal/metrics")
-    async def metrics():
-        from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
-
-        return Response(generate_latest(), headers={"Content-Type": CONTENT_TYPE_LATEST})
 
     @app.post("/v1/systemone")
     def decide(body: DecisionRequest):

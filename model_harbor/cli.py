@@ -2,9 +2,11 @@ import argparse
 import json
 import logging
 import os
+from typing import get_args
 
 from pydantic import ValidationError
 
+from .config import Capability
 from .runtime.config import EngineSpec
 
 
@@ -12,44 +14,45 @@ def build_parser():
     parser = argparse.ArgumentParser(prog="model-harbor")
     commands = parser.add_subparsers(dest="command", required=True)
     gateway = commands.add_parser("serve", help="Start the MaaS gateway")
-    gateway.add_argument("--host", default=None)
-    gateway.add_argument("--port", type=int, default=None)
+    gateway.add_argument("--host")
+    gateway.add_argument("--port", type=int)
     engine = commands.add_parser("engine", help="Start one foreground model engine")
     engine.add_argument("--config-json", help=argparse.SUPPRESS)
     engine.add_argument("--name", default="qwen-local")
     engine.add_argument("--model-path")
-    engine.add_argument(
-        "--capability", choices=["chat", "embedding", "rerank", "decision"], default="chat"
-    )
+    engine.add_argument("--capability", choices=get_args(Capability))
     engine.add_argument("--embedding-model", help="Known embedding model name for input formatting")
-    engine.add_argument("--model-family", choices=["auto", "qwen", "gemma4"], default="auto")
-    engine.add_argument("--host", choices=["127.0.0.1", "0.0.0.0"], default="127.0.0.1")
+    engine.add_argument("--model-family", choices=["auto", "qwen", "gemma4"])
+    engine.add_argument("--host", choices=["127.0.0.1", "0.0.0.0"])
     engine.add_argument("--port", type=int, help="Default: 5091 for decision, 5058 otherwise")
-    engine.add_argument("--gpu-id", default="0")
+    engine.add_argument("--gpu-id")
     engine.add_argument(
         "--gpu-util",
         "--gpu-memory-utilization",
         dest="gpu_memory_utilization",
         type=float,
-        default=0.9,
     )
-    engine.add_argument("--tensor-parallel-size", type=int, default=1)
-    engine.add_argument("--pipeline-parallel-size", type=int, default=1)
-    engine.add_argument("--max-model-len", type=int, default=64000)
-    engine.add_argument("--max-num-seqs", type=int, default=256)
+    engine.add_argument("--tensor-parallel-size", type=int)
+    engine.add_argument("--pipeline-parallel-size", type=int)
+    engine.add_argument("--max-model-len", type=int)
+    engine.add_argument("--max-num-seqs", type=int)
     engine.add_argument("--max-num-batched-tokens", type=int)
-    engine.add_argument("--max-images-per-prompt", type=int, default=10)
+    engine.add_argument("--max-images-per-prompt", type=int)
     engine.add_argument("--quantization")
-    engine.add_argument("--dtype", default="auto")
+    engine.add_argument("--dtype")
     engine.add_argument("--trust-remote-code", action="store_true")
     engine.add_argument("--enforce-eager", action="store_true")
-    engine.add_argument(
-        "--enable-prefix-caching", action=argparse.BooleanOptionalAction, default=True
+    engine.add_argument("--enable-prefix-caching", action=argparse.BooleanOptionalAction)
+    engine.add_argument("--processor-mode", choices=["auto", "processor", "tokenizer"])
+    engine.add_argument("--startup-timeout-seconds", type=float)
+    # An omitted port is resolved by EngineSpec after it knows the capability.
+    engine.set_defaults(
+        **{
+            name: field.default
+            for name, field in EngineSpec.model_fields.items()
+            if not field.is_required() and name != "port"
+        }
     )
-    engine.add_argument(
-        "--processor-mode", choices=["auto", "processor", "tokenizer"], default="auto"
-    )
-    engine.add_argument("--startup-timeout-seconds", type=float, default=900)
     return parser
 
 

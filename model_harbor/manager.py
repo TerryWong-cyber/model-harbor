@@ -7,6 +7,7 @@ import signal
 import socket
 import sys
 import time
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
@@ -15,6 +16,7 @@ import httpx
 from fastapi import HTTPException
 
 from .config import ModelRoute, Settings
+from .pooling_models import get_model_spec, infer_model_spec
 from .runtime.config import EngineSpec
 
 
@@ -38,6 +40,10 @@ class ManagedEngine:
     status: str = "starting"
     error: str | None = None
     task: asyncio.Task | None = None
+
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self.spec.port}"
 
     def public(self):
         return {
@@ -85,18 +91,15 @@ class ModelManager:
         except (ValueError, OSError) as exc:
             raise HTTPException(400, "Invalid or inaccessible local model path") from exc
         if spec.capability == "embedding":
-            from .pooling_models import get_model_spec, infer_model_spec
-
             try:
-                try:
-                    model = get_model_spec(spec.embedding_model or spec.name)
-                except ValueError:
-                    if spec.embedding_model:
-                        raise
-                    model = infer_model_spec(spec.model_path)
-                spec = spec.model_copy(update={"embedding_model": model.name})
+                model = (
+                    get_model_spec(spec.embedding_model)
+                    if spec.embedding_model
+                    else infer_model_spec(spec.model_path, name=spec.name)
+                )
             except ValueError as exc:
                 raise HTTPException(400, "Specify a supported embedding_model") from exc
+            spec = spec.model_copy(update={"embedding_model": model.name})
         if spec.host != "127.0.0.1":
             raise HTTPException(400, "Managed engines must bind to 127.0.0.1")
         if spec.port == self.settings.port:
@@ -154,31 +157,58 @@ class ModelManager:
     def unregister(self, entry):
         # Restore all aliases that shared this engine, but only while we still own them.
         for name, current in list(self.settings.models.items()):
-            if current.api_key == entry.token:
-                if name in entry.previous_routes:
-                    self.settings.models[name] = entry.previous_routes[name]
-                else:
-                    self.settings.models.pop(name, None)
+            if current.api_key != entry.token:
+                continue
+            if name in entry.previous_routes:
+                self.settings.models[name] = entry.previous_routes[name]
+            else:
+                del self.settings.models[name]
+
+    async def _probe_and_register(self, entry):
+        internal_health = entry.spec.capability in {"chat", "decision"}
+        path = "/internal/health" if internal_health else "/v1/models"
+        response = await self.client.get(
+            entry.url + path, headers={"Authorization": f"Bearer {entry.token}"}, timeout=2
+        )
+        if response.status_code != 200:
+            return
+        health = response.json()
+        if not isinstance(health, dict):
+            return
+        if internal_health:
+            if health.get("status") != "ready" or health.get("instance_id") != entry.id:
+                return
+        else:
+            models = health.get("data")
+            if not isinstance(models, list) or not any(
+                isinstance(item, dict) and item.get("id") == entry.spec.name for item in models
+            ):
+                return
+        for name in set(entry.previous_routes) | {entry.spec.name}:
+            previous = entry.previous_routes.get(name)
+            self.settings.models[name] = ModelRoute(
+                url=entry.url,
+                api_key=entry.token,
+                owned_by=previous.owned_by if previous else "local",
+                capability=entry.spec.capability,
+                upstream_model=entry.spec.name,
+                embedding_model=entry.spec.embedding_model,
+            )
+        entry.status = "ready"
 
     async def terminate(self, entry):
         if entry.group_closed:
             return
         # Kill the process group: tensor-parallel workers must not outlive the launcher.
-        try:
+        with suppress(ProcessLookupError):
             os.killpg(entry.process.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        try:
+        with suppress(asyncio.TimeoutError):
             await asyncio.wait_for(
                 entry.process.wait(), timeout=self.settings.engine_stop_timeout_seconds
             )
-        except asyncio.TimeoutError:
-            pass
         # Even if the leader exited promptly, terminate any remaining GPU workers.
-        try:
+        with suppress(ProcessLookupError):
             os.killpg(entry.process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
         await entry.process.wait()
         entry.group_closed = True
 
@@ -187,49 +217,8 @@ class ModelManager:
         try:
             while entry.process.returncode is None:
                 if entry.status == "starting":
-                    try:
-                        response = await self.client.get(
-                            f"http://127.0.0.1:{entry.spec.port}"
-                            + (
-                                "/internal/health"
-                                if entry.spec.capability in {"chat", "decision"}
-                                else "/v1/models"
-                            ),
-                            headers={"Authorization": f"Bearer {entry.token}"},
-                            timeout=2,
-                        )
-                        health = response.json() if response.status_code == 200 else {}
-                        chat_ready = (
-                            isinstance(health, dict)
-                            and health.get("status") == "ready"
-                            and health.get("instance_id") == entry.id
-                        )
-                        pooling_ready = (
-                            isinstance(health, dict)
-                            and isinstance(health.get("data"), list)
-                            and any(
-                                isinstance(item, dict) and item.get("id") == entry.spec.name
-                                for item in health["data"]
-                            )
-                        )
-                        if (
-                            chat_ready
-                            if entry.spec.capability in {"chat", "decision"}
-                            else pooling_ready
-                        ):
-                            for name in set(entry.previous_routes) | {entry.spec.name}:
-                                previous = entry.previous_routes.get(name)
-                                self.settings.models[name] = ModelRoute(
-                                    url=f"http://127.0.0.1:{entry.spec.port}",
-                                    api_key=entry.token,
-                                    owned_by=previous.owned_by if previous else "local",
-                                    capability=entry.spec.capability,
-                                    upstream_model=entry.spec.name,
-                                    embedding_model=entry.spec.embedding_model,
-                                )
-                            entry.status = "ready"
-                    except (ValueError, OSError, httpx.HTTPError):
-                        pass
+                    with suppress(ValueError, OSError, httpx.HTTPError):
+                        await self._probe_and_register(entry)
                     if entry.status == "starting" and time.monotonic() >= deadline:
                         entry.error = "Engine startup timed out; inspect logs"
                         entry.status = "failed"
@@ -240,8 +229,6 @@ class ModelManager:
             entry.error = f"Engine exited with code {entry.process.returncode}; inspect logs"
             # The leader may have exited while GPU workers remain alive.
             await self.terminate(entry)
-        except asyncio.CancelledError:
-            raise
         except Exception:
             entry.status, entry.error = "failed", "Engine supervisor failed; inspect logs"
             await self.terminate(entry)
@@ -250,20 +237,17 @@ class ModelManager:
 
     async def stop(self, engine_id):
         async with self.lock:
-            return await self._stop(engine_id)
-
-    async def _stop(self, engine_id):
-        entry = self.get(engine_id)
-        if entry.status == "stopped":
+            entry = self.get(engine_id)
+            if entry.status == "stopped":
+                return entry.public()
+            entry.status = "stopping"
+            if entry.task:
+                entry.task.cancel()
+                await asyncio.gather(entry.task, return_exceptions=True)
+            self.unregister(entry)
+            await self.terminate(entry)
+            entry.status = "stopped"
             return entry.public()
-        entry.status = "stopping"
-        if entry.task:
-            entry.task.cancel()
-            await asyncio.gather(entry.task, return_exceptions=True)
-        self.unregister(entry)
-        await self.terminate(entry)
-        entry.status = "stopped"
-        return entry.public()
 
     def logs(self, engine_id):
         entry = self.get(engine_id)

@@ -4,12 +4,14 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from ..config import Capability
+
 
 class EngineSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:/-]*$")
-    capability: Literal["chat", "embedding", "rerank", "decision"] = "chat"
+    capability: Capability = "chat"
     embedding_model: str | None = None
     model_path: str = Field(min_length=1, max_length=4096)
     host: Literal["127.0.0.1", "0.0.0.0"] = "127.0.0.1"
@@ -40,10 +42,11 @@ class EngineSpec(BaseModel):
 
     @model_validator(mode="after")
     def validate_parallelism(self):
-        if self.tensor_parallel_size * self.pipeline_parallel_size > len(self.gpu_id.split(",")):
+        gpu_count = len(self.gpu_id.split(","))
+        if self.tensor_parallel_size * self.pipeline_parallel_size > gpu_count:
             raise ValueError("Parallel workers exceed the number of visible GPU IDs")
         if self.capability == "decision":
-            if len(self.gpu_id.split(",")) != 1:
+            if gpu_count != 1:
                 raise ValueError("Decision engines require a single GPU")
             if self.quantization is not None:
                 raise ValueError("Decision engines do not support quantization")

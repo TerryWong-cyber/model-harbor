@@ -1,7 +1,6 @@
 import asyncio
 import base64
 import copy
-import hmac
 import inspect
 import io
 import json
@@ -13,17 +12,15 @@ from contextlib import aclosing, asynccontextmanager, suppress
 from uuid import uuid4
 
 import anyio
-from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import Response, StreamingResponse
+from fastapi import HTTPException
+from fastapi.responses import JSONResponse, StreamingResponse
 from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field
 
 from model_harbor.observability import (
     DiagnosticError,
-    RequestLoggingMiddleware,
     configure_logging,
     diagnostics,
-    error_fields,
     mark_failed,
     stack_frames,
 )
@@ -33,6 +30,7 @@ from model_harbor.observability import (
 
 from .config import EngineSpec
 from .gemma import THOUGHT, parse_gemma_output
+from .http import create_internal_app
 from .parsing import parse_qwen_tool_calls, split_qwen_reasoning
 
 
@@ -49,6 +47,36 @@ class InternalRequest(BaseModel):
     repetition_penalty: float = Field(1, gt=0)
     seed: int | None = None
     enable_thinking: bool = False
+
+
+def _prepare_conversation(messages: list[dict], image_limit: int):
+    """Give the template image placeholders and pass their decoded pixels to vLLM."""
+    conversation = copy.deepcopy(messages)
+    images = []
+    total_pixels = 0
+    for message in conversation:
+        content = message.get("content")
+        if isinstance(content, str):
+            continue
+        if not isinstance(content, list):
+            raise HTTPException(400, "Invalid internal message content")
+        for item in content:
+            if item.get("type") != "image":
+                continue
+            encoded = item.pop("image_base64", None)
+            if not isinstance(encoded, str) or len(encoded) > 90 * 1024 * 1024:
+                raise HTTPException(413, "Invalid or oversized internal image")
+            try:
+                with Image.open(io.BytesIO(base64.b64decode(encoded, validate=True))) as image:
+                    total_pixels += image.width * image.height
+                    if total_pixels > 64 * 1024 * 1024:
+                        raise HTTPException(413, "Internal images exceed pixel limit")
+                    images.append(image.convert("RGB"))
+            except (ValueError, OSError) as exc:
+                raise HTTPException(400, "Invalid internal image") from exc
+    if len(images) > image_limit:
+        raise HTTPException(400, "Too many images")
+    return conversation, images
 
 
 class VLLMRuntime:
@@ -70,21 +98,17 @@ class VLLMRuntime:
                 "GPU dependencies are missing; install model-harbor[gpu] in a compatible Linux/CUDA environment"
             ) from exc
 
-        if self.spec.processor_mode == "tokenizer":
+        loader = AutoTokenizer if self.spec.processor_mode == "tokenizer" else AutoProcessor
+        try:
+            self.processor = loader.from_pretrained(
+                self.spec.model_path, trust_remote_code=self.spec.trust_remote_code
+            )
+        except (ValueError, OSError):
+            if self.spec.processor_mode != "auto":
+                raise
             self.processor = AutoTokenizer.from_pretrained(
                 self.spec.model_path, trust_remote_code=self.spec.trust_remote_code
             )
-        else:
-            try:
-                self.processor = AutoProcessor.from_pretrained(
-                    self.spec.model_path, trust_remote_code=self.spec.trust_remote_code
-                )
-            except (ValueError, OSError):
-                if self.spec.processor_mode == "processor":
-                    raise
-                self.processor = AutoTokenizer.from_pretrained(
-                    self.spec.model_path, trust_remote_code=self.spec.trust_remote_code
-                )
         args = self.spec.engine_args()
         if self.model_family == "gemma4":
             # The gateway accepts text/images only. Unspecified modalities default
@@ -112,32 +136,9 @@ class VLLMRuntime:
         from vllm import SamplingParams
         from vllm.sampling_params import RequestOutputKind
 
-        images = []
-        conversation = copy.deepcopy(request.conversation)
-        total_pixels = 0
-        for msg in conversation:
-            content = msg.get("content")
-            if isinstance(content, str):
-                continue
-            if not isinstance(content, list):
-                raise HTTPException(400, "Invalid internal message content")
-            for item in content:
-                if item.get("type") == "image":
-                    encoded = item.pop("image_base64", None)
-                    if not isinstance(encoded, str) or len(encoded) > 90 * 1024 * 1024:
-                        raise HTTPException(413, "Invalid or oversized internal image")
-                    try:
-                        with Image.open(
-                            io.BytesIO(base64.b64decode(encoded, validate=True))
-                        ) as image:
-                            total_pixels += image.width * image.height
-                            if total_pixels > 64 * 1024 * 1024:
-                                raise HTTPException(413, "Internal images exceed pixel limit")
-                            images.append(image.convert("RGB"))
-                    except (ValueError, OSError) as exc:
-                        raise HTTPException(400, "Invalid internal image") from exc
-        if len(images) > self.spec.max_images_per_prompt:
-            raise HTTPException(400, "Too many images")
+        conversation, images = _prepare_conversation(
+            request.conversation, self.spec.max_images_per_prompt
+        )
         kwargs = dict(
             conversation=conversation,
             tokenize=False,
@@ -255,12 +256,12 @@ class VLLMRuntime:
                 async for item in iterator:
                     yield item
         except Exception as exc:
-            mark_failed(exc)
+            fields = mark_failed(exc)
             log_event(
                 "runtime_request_failed",
                 level=logging.ERROR,
                 model=self.spec.name,
-                **{"engine_request_id": engine_request_id, **error_fields(exc)},
+                **{"engine_request_id": engine_request_id, **fields},
                 stack=stack_frames(exc),
                 total_ms=round((time.perf_counter() - prepared_at) * 1000, 3),
             )
@@ -277,13 +278,12 @@ class VLLMRuntime:
                 "model_family": "gemma4",
                 "reasoning_in_prompt": reasoning_in_prompt,
             }
-        request_id = engine_request_id
         started, previous, final = time.perf_counter(), "", None
         completed = False
         first_token_ms = None
         try:
             async for output in self.engine.generate(
-                prompt=prompt, sampling_params=sampling, request_id=request_id
+                prompt=prompt, sampling_params=sampling, request_id=engine_request_id
             ):
                 text = output.outputs[0].text
                 if not text.startswith(previous):
@@ -325,7 +325,7 @@ class VLLMRuntime:
             # Also runs when the HTTP stream is cancelled by a disconnected caller.
             with anyio.CancelScope(shield=True):
                 with suppress(Exception):
-                    await self.engine.abort(request_id)
+                    await self.engine.abort(engine_request_id)
 
 
 def create_engine_app(
@@ -333,8 +333,6 @@ def create_engine_app(
 ):
     configure_logging()
     runtime = runtime or VLLMRuntime(spec)
-    token = token if token is not None else os.environ.get("HARBOR_ENGINE_TOKEN", "")
-    instance_id = instance_id or os.environ.get("HARBOR_ENGINE_INSTANCE_ID", "standalone")
 
     @asynccontextmanager
     async def lifespan(app):
@@ -344,41 +342,23 @@ def create_engine_app(
         finally:
             await runtime.close()
 
-    async def authenticate(request: Request):
-        if token and not hmac.compare_digest(
-            request.headers.get("authorization", "").encode(), f"Bearer {token}".encode()
-        ):
-            raise HTTPException(401, "Invalid engine token")
-
-    app = FastAPI(
-        title="Model Harbor Engine", lifespan=lifespan, dependencies=[Depends(authenticate)]
+    app = create_internal_app(
+        spec,
+        title="Model Harbor Engine",
+        service="engine",
+        lifespan=lifespan,
+        token=token,
+        instance_id=instance_id,
     )
-    # Import here to avoid a circular import when the gateway starts without GPU dependencies.
-    from model_harbor.app import BodyLimitMiddleware
-
-    app.add_middleware(BodyLimitMiddleware, limit=96 * 1024 * 1024)
-    app.add_middleware(RequestLoggingMiddleware, service="engine")
 
     @app.exception_handler(HTTPException)
     async def diagnostic_error(request, exc):
-        from fastapi.responses import JSONResponse
-
         mark_failed(exc)
         payload = {"detail": exc.detail}
         telemetry = diagnostics(getattr(exc, "diagnostics", {}))
         if telemetry:
             payload["diagnostics"] = telemetry
         return JSONResponse(payload, status_code=exc.status_code, headers=exc.headers)
-
-    @app.get("/internal/health")
-    async def health():
-        return {"status": "ready", "model": spec.name, "instance_id": instance_id}
-
-    @app.get("/internal/metrics")
-    async def metrics():
-        from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
-
-        return Response(generate_latest(), headers={"Content-Type": CONTENT_TYPE_LATEST})
 
     @app.post("/internal/generate")
     async def generate(body: InternalRequest):
@@ -396,8 +376,7 @@ def create_engine_app(
                     async for event in events:
                         yield json.dumps(event, ensure_ascii=False) + "\n"
             except Exception as exc:
-                mark_failed(exc)
-                fields = error_fields(exc)
+                fields = mark_failed(exc)
                 # Also covers injected/custom runtimes that do not emit lifecycle logs.
                 log_event("runtime_stream_failed", level=logging.ERROR, model=spec.name, **fields)
                 yield (

@@ -10,7 +10,7 @@ from referencing.exceptions import Unresolvable
 
 from .engine import EngineClient
 from .images import load_image
-from .schemas import ChatRequest
+from .schemas import ChatRequest, Message
 
 
 def thinking_enabled(body: ChatRequest) -> bool:
@@ -36,13 +36,11 @@ class PreparedChat:
     enabled: bool
 
 
-async def prepare(body: ChatRequest, engine: EngineClient) -> PreparedChat:
-    model = body.model or engine.settings.default_model
-    engine.route(model)
+async def _prepare_messages(messages: list[Message], engine: EngineClient) -> list[dict]:
     settings = engine.settings
     images = sum(
         1
-        for msg in body.messages
+        for msg in messages
         if isinstance(msg.content, list)
         for item in msg.content
         if item["type"] == "image_url"
@@ -51,7 +49,7 @@ async def prepare(body: ChatRequest, engine: EngineClient) -> PreparedChat:
         raise HTTPException(400, "Too many images in one prompt")
     conversation = []
     total_pixels = 0
-    for message in body.messages:
+    for message in messages:
         msg = message.model_dump(exclude_none=True)
         if message.role == "developer":
             msg["role"] = "system"
@@ -82,7 +80,10 @@ async def prepare(body: ChatRequest, engine: EngineClient) -> PreparedChat:
                     content.append({"type": "image", "image_base64": encoded})
             msg["content"] = content
         conversation.append(msg)
+    return conversation
 
+
+def _select_tools(body: ChatRequest) -> tuple[list[dict], str | None]:
     tools = [] if body.tool_choice == "none" else body.tools
     required_name = None
     if isinstance(body.tool_choice, dict):
@@ -93,50 +94,59 @@ async def prepare(body: ChatRequest, engine: EngineClient) -> PreparedChat:
         tools = [tool for tool in tools if tool["function"]["name"] == required_name]
         if not required_name or not tools:
             raise HTTPException(400, "tool_choice references an unknown tool")
+    return tools, required_name
 
+
+def _check_local_refs(node):
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if (
+                key in {"$ref", "$dynamicRef"}
+                and isinstance(value, str)
+                and not value.startswith("#")
+            ):
+                raise HTTPException(400, "Only local JSON schema references are supported")
+            if key == "$id":
+                raise HTTPException(400, "JSON schema $id is not supported")
+            _check_local_refs(value)
+    elif isinstance(node, list):
+        for value in node:
+            _check_local_refs(value)
+
+
+def _response_schema(fmt: dict) -> dict | None:
+    if fmt.get("type") == "json_object":
+        return None
+    if fmt.get("type") != "json_schema":
+        raise HTTPException(400, "Unsupported response_format")
+    option = fmt.get("json_schema")
+    schema = option.get("schema") if isinstance(option, dict) else None
+    if not isinstance(schema, dict):
+        raise HTTPException(400, "json_schema requires a schema object")
+    _check_local_refs(schema)
+    try:
+        validators.validator_for(schema).check_schema(schema)
+    except SchemaError as exc:
+        raise HTTPException(400, "Invalid JSON schema") from exc
+    return schema
+
+
+async def prepare(body: ChatRequest, engine: EngineClient) -> PreparedChat:
+    model = body.model or engine.settings.default_model
+    engine.route(model)
+    conversation = await _prepare_messages(body.messages, engine)
+    tools, required_name = _select_tools(body)
     schema = None
     if body.response_format:
-        fmt = body.response_format
-        if fmt.get("type") == "json_schema":
-            option = fmt.get("json_schema")
-            schema = option.get("schema") if isinstance(option, dict) else None
-            if not isinstance(schema, dict):
-                raise HTTPException(400, "json_schema requires a schema object")
-
-            def local_refs_only(node):
-                if isinstance(node, dict):
-                    for key, value in node.items():
-                        if (
-                            key in {"$ref", "$dynamicRef"}
-                            and isinstance(value, str)
-                            and not value.startswith("#")
-                        ):
-                            raise HTTPException(
-                                400, "Only local JSON schema references are supported"
-                            )
-                        if key == "$id":
-                            raise HTTPException(400, "JSON schema $id is not supported")
-                        local_refs_only(value)
-                elif isinstance(node, list):
-                    for value in node:
-                        local_refs_only(value)
-
-            local_refs_only(schema)
-            try:
-                validators.validator_for(schema).check_schema(schema)
-            except SchemaError as exc:
-                raise HTTPException(400, "Invalid JSON schema") from exc
-        elif fmt.get("type") != "json_object":
-            raise HTTPException(400, "Unsupported response_format")
+        schema = _response_schema(body.response_format)
         instruction = "Return only valid JSON, without Markdown fences."
         if schema is not None:
             instruction += " Match this JSON schema: " + json.dumps(schema, ensure_ascii=False)
         conversation.insert(0, {"role": "system", "content": instruction})
 
     enabled = thinking_enabled(body)
-    payload = {
-        key: getattr(body, key)
-        for key in (
+    payload = body.model_dump(
+        include={
             "max_tokens",
             "temperature",
             "top_p",
@@ -144,8 +154,8 @@ async def prepare(body: ChatRequest, engine: EngineClient) -> PreparedChat:
             "presence_penalty",
             "repetition_penalty",
             "seed",
-        )
-    }
+        }
+    )
     payload.update(
         conversation=conversation,
         tools=tools,
@@ -162,16 +172,20 @@ async def complete(body: ChatRequest, engine: EngineClient) -> dict:
     return format_completion(body, prepared, result, (time.perf_counter() - started) * 1000)
 
 
+def format_tool_call(call: dict) -> dict:
+    return {
+        "id": f"call_{uuid4().hex}",
+        "type": "function",
+        "function": {
+            "name": call["name"],
+            "arguments": json.dumps(call["arguments"], ensure_ascii=False),
+        },
+    }
+
+
 def format_completion(
     body: ChatRequest, prepared: PreparedChat, result: dict, gateway_ms=0
 ) -> dict:
-    model, schema, tools, required_name, enabled = (
-        prepared.model,
-        prepared.schema,
-        prepared.tools,
-        prepared.required_name,
-        prepared.enabled,
-    )
     text = result.get("parsed_text", result.get("raw_text", ""))
     message = {"role": "assistant", "content": text}
     finish = "length" if result.get("finish_reason") == "length" else "stop"
@@ -179,7 +193,7 @@ def format_completion(
     if not isinstance(calls, list):
         raise HTTPException(502, "Invalid model tool calls")
     if calls:
-        offered = {tool["function"]["name"] for tool in tools}
+        offered = {tool["function"]["name"] for tool in prepared.tools}
         formatted = []
         for call in calls:
             if (
@@ -188,19 +202,10 @@ def format_completion(
                 or not isinstance(call.get("arguments"), dict)
             ):
                 raise HTTPException(502, "Model returned an invalid or unavailable tool call")
-            formatted.append(
-                {
-                    "id": f"call_{uuid4().hex}",
-                    "type": "function",
-                    "function": {
-                        "name": call["name"],
-                        "arguments": json.dumps(call["arguments"], ensure_ascii=False),
-                    },
-                }
-            )
+            formatted.append(format_tool_call(call))
         message.update(content=text or None, tool_calls=formatted)
         finish = "tool_calls"
-    elif body.tool_choice == "required" or required_name:
+    elif body.tool_choice == "required" or prepared.required_name:
         raise HTTPException(502, "Model did not produce the required tool call")
     elif body.response_format:
         clean = text.strip()
@@ -208,8 +213,8 @@ def format_completion(
             clean = clean.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
         try:
             value = json.loads(clean)
-            if schema is not None:
-                validators.validator_for(schema)(schema).validate(value)
+            if prepared.schema is not None:
+                validators.validator_for(prepared.schema)(prepared.schema).validate(value)
             elif not isinstance(value, dict):
                 raise ValueError()
         except (ValueError, ValidationError, Unresolvable) as exc:
@@ -217,7 +222,7 @@ def format_completion(
                 502, "Model output does not satisfy the requested JSON format"
             ) from exc
         message["content"] = json.dumps(value, ensure_ascii=False)
-    if enabled:
+    if prepared.enabled:
         message["reasoning_content"] = result.get("reasoning_content", "")
     prompt, completion = result.get("prompt_tokens", 0), result.get("completion_tokens", 0)
     if not all(isinstance(count, int) and count >= 0 for count in (prompt, completion)):
@@ -226,7 +231,7 @@ def format_completion(
         "id": f"chatcmpl-{uuid4().hex}",
         "object": "chat.completion",
         "created": int(time.time()),
-        "model": model,
+        "model": prepared.model,
         "choices": [{"index": 0, "message": message, "finish_reason": finish}],
         "usage": {
             "prompt_tokens": prompt,

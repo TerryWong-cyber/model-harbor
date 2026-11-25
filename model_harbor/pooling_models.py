@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -89,10 +88,9 @@ def _key(value: str) -> str:
     return value.strip().lower()
 
 
-_MODEL_INDEX: dict[str, ModelSpec] = {}
-for _spec in MODEL_SPECS:
-    for _name in (_spec.name, _spec.model_id, *_spec.aliases):
-        _MODEL_INDEX[_key(_name)] = _spec
+_MODEL_INDEX = {
+    _key(name): spec for spec in MODEL_SPECS for name in (spec.name, spec.model_id, *spec.aliases)
+}
 
 
 def supported_model_names() -> tuple[str, ...]:
@@ -111,16 +109,14 @@ def get_model_spec(model: str) -> ModelSpec:
         ) from exc
 
 
-def infer_model_spec(model_path: str) -> ModelSpec:
-    """Infer a registered model from a conventional local directory name."""
+def infer_model_spec(model_path: str, *, name: str = "") -> ModelSpec:
+    """Resolve the deployment name first, then try the model path and its basename."""
 
-    normalized_path = model_path.rstrip("/\\")
-    basename = normalized_path.replace("\\", "/").rsplit("/", 1)[-1]
-    for candidate in (model_path, basename):
-        try:
-            return get_model_spec(candidate)
-        except ValueError:
-            pass
+    basename = model_path.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+    for candidate in (name, model_path, basename):
+        spec = _MODEL_INDEX.get(_key(candidate))
+        if spec is not None:
+            return spec
     raise ValueError(
         f"Cannot infer a supported model from model-path {model_path!r}; "
         "use a conventional model directory name or also pass --model"
@@ -174,19 +170,12 @@ def format_embedding_input(
     if input_type == "raw":
         return value
 
-    is_single = isinstance(value, str)
-    if is_single:
-        texts: Sequence[str] = [value]
-    elif isinstance(value, list) and all(isinstance(item, str) for item in value):
-        texts = value
-    else:
+    if isinstance(value, str):
+        return _format_text(value, spec, input_type, instruction, title)
+    # Validated batches are nonempty and homogeneous.
+    if not isinstance(value[0], str):
         raise ValueError("input_type=query/document requires string input, not token ids")
-
-    formatted = [
-        _format_text(text, spec, input_type=input_type, instruction=instruction, title=title)
-        for text in texts
-    ]
-    return formatted[0] if is_single else formatted
+    return [_format_text(text, spec, input_type, instruction, title) for text in value]
 
 
 def _format_text(

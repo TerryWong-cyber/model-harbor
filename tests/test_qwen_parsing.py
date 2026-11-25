@@ -1,62 +1,31 @@
-import unittest
+import pytest
 
 from model_harbor.runtime.parsing import parse_qwen_tool_calls, split_qwen_reasoning
 
 
-class QwenToolCallParserTest(unittest.TestCase):
-    def test_splits_reasoning_with_explicit_opening_tag(self):
-        reasoning, answer, status = split_qwen_reasoning(
-            "<think>work it out</think>\n\n42",
-            enable_thinking=True,
-        )
+@pytest.mark.parametrize(
+    "raw, thinking, expected",
+    [
+        ("<think>work it out</think>\n\n42", True, ("work it out", "42", "parsed")),
+        ("work it out</think>\n\n42", True, ("work it out", "42", "parsed")),
+        ("<think>unfinished reasoning", True, ("unfinished reasoning", "", "missing_end_tag")),
+        ("direct answer", False, ("", "direct answer", "disabled")),
+    ],
+)
+def test_split_qwen_reasoning(raw, thinking, expected):
+    assert split_qwen_reasoning(raw, enable_thinking=thinking) == expected
 
-        self.assertEqual(reasoning, "work it out")
-        self.assertEqual(answer, "42")
-        self.assertEqual(status, "parsed")
 
-    def test_splits_reasoning_when_template_supplies_opening_tag(self):
-        reasoning, answer, status = split_qwen_reasoning(
-            "work it out</think>\n\n42",
-            enable_thinking=True,
-        )
+def test_parses_hermes_json_call():
+    raw = '<tool_call>{"name":"provider__tool","arguments":{"enabled":true}}</tool_call>'
+    assert parse_qwen_tool_calls(raw) == (
+        "",
+        [{"name": "provider__tool", "arguments": {"enabled": True}}],
+    )
 
-        self.assertEqual(reasoning, "work it out")
-        self.assertEqual(answer, "42")
-        self.assertEqual(status, "parsed")
 
-    def test_rejects_incomplete_thinking_as_final_answer(self):
-        reasoning, answer, status = split_qwen_reasoning(
-            "<think>unfinished reasoning",
-            enable_thinking=True,
-        )
-
-        self.assertEqual(reasoning, "unfinished reasoning")
-        self.assertEqual(answer, "")
-        self.assertEqual(status, "missing_end_tag")
-
-    def test_non_thinking_output_is_preserved(self):
-        reasoning, answer, status = split_qwen_reasoning(
-            "direct answer",
-            enable_thinking=False,
-        )
-
-        self.assertEqual(reasoning, "")
-        self.assertEqual(answer, "direct answer")
-        self.assertEqual(status, "disabled")
-
-    def test_parses_hermes_json_call(self):
-        text, calls = parse_qwen_tool_calls(
-            '<tool_call>{"name":"provider__tool","arguments":{"enabled":true}}</tool_call>'
-        )
-
-        self.assertEqual(text, "")
-        self.assertEqual(
-            calls,
-            [{"name": "provider__tool", "arguments": {"enabled": True}}],
-        )
-
-    def test_parses_qwen35_xml_call_and_coerces_boolean(self):
-        raw = """<tool_call>
+def test_parses_qwen35_xml_call_and_coerces_boolean():
+    raw = """<tool_call>
 <function=image_translation__translate_image_from_oss>
 <parameter=bucket>
 marketing
@@ -72,33 +41,22 @@ True
 </parameter>
 </function>
 </tool_call>"""
-
-        text, calls = parse_qwen_tool_calls(raw)
-
-        self.assertEqual(text, "")
-        self.assertEqual(
-            calls,
-            [
-                {
-                    "name": "image_translation__translate_image_from_oss",
-                    "arguments": {
-                        "bucket": "marketing",
-                        "image_key": "posters/launch.jpg",
-                        "language": "zh_en",
-                        "segment": True,
-                    },
-                }
-            ],
-        )
-
-    def test_preserves_unparseable_tool_markup_as_text(self):
-        raw = "before <tool_call><broken></tool_call> after"
-
-        text, calls = parse_qwen_tool_calls(raw)
-
-        self.assertEqual(text, raw)
-        self.assertEqual(calls, [])
+    assert parse_qwen_tool_calls(raw) == (
+        "",
+        [
+            {
+                "name": "image_translation__translate_image_from_oss",
+                "arguments": {
+                    "bucket": "marketing",
+                    "image_key": "posters/launch.jpg",
+                    "language": "zh_en",
+                    "segment": True,
+                },
+            }
+        ],
+    )
 
 
-if __name__ == "__main__":
-    unittest.main()
+def test_preserves_unparseable_tool_markup_as_text():
+    raw = "before <tool_call><broken></tool_call> after"
+    assert parse_qwen_tool_calls(raw) == (raw, [])

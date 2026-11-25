@@ -1,8 +1,6 @@
 import asyncio
 import hmac
-import logging
 from contextlib import asynccontextmanager
-from typing import Literal
 from uuid import uuid4
 
 import httpx
@@ -11,50 +9,15 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 
 from .chat import complete
-from .config import Settings
+from .config import Capability, Settings
+from .decision import add_decision_routes
 from .engine import EngineClient
-from .observability import (
-    RequestLoggingMiddleware,
-    configure_logging,
-    error_fields,
-    event,
-    mark_failed,
-    request_context,
-)
+from .middleware import BodyLimitMiddleware
+from .observability import RequestLoggingMiddleware, configure_logging, log_inference_failure
+from .pooling import add_pooling_routes
+from .responses import finish_response, new_response, to_chat_request
+from .runtime.config import EngineSpec
 from .schemas import ChatRequest, ResponsesRequest
-
-
-class BodyLimitMiddleware:
-    """Bound actual received bytes even when Content-Length is absent or incorrect."""
-
-    def __init__(self, app, limit: int):
-        self.app, self.limit = app, limit
-
-    async def __call__(self, scope, receive, send):
-        if scope["type"] != "http":
-            return await self.app(scope, receive, send)
-        chunks, size = [], 0
-        while True:
-            event = await receive()
-            if event["type"] == "http.disconnect":
-                return
-            size += len(event.get("body", b""))
-            if size > self.limit:
-                response = JSONResponse({"detail": "Request body too large"}, status_code=413)
-                return await response(scope, receive, send)
-            chunks.append(event.get("body", b""))
-            if not event.get("more_body", False):
-                break
-        delivered = False
-
-        async def bounded_receive():
-            nonlocal delivered
-            if not delivered:
-                delivered = True
-                return {"type": "http.request", "body": b"".join(chunks), "more_body": False}
-            return await receive()
-
-        await self.app(scope, bounded_receive, send)
 
 
 def create_app(settings: Settings | None = None, *, transport=None) -> FastAPI:
@@ -107,14 +70,7 @@ def create_app(settings: Settings | None = None, *, transport=None) -> FastAPI:
     @app.exception_handler(HTTPException)
     async def inference_http_error(request: Request, exc):
         if request.method == "POST" and not request.url.path.startswith("/admin/"):
-            mark_failed(exc)
-            context = request_context.get() or {}
-            event(
-                "inference_http_error",
-                level=logging.ERROR,
-                path=request.url.path,
-                **{**context.get("telemetry", {}), **error_fields(exc)},
-            )
+            log_inference_failure("inference_http_error", exc, path=request.url.path)
         return JSONResponse(
             {"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers
         )
@@ -124,15 +80,11 @@ def create_app(settings: Settings | None = None, *, transport=None) -> FastAPI:
         return {"status": "ok", "service": "model-harbor"}
 
     api = APIRouter(dependencies=[Depends(authenticate)])
-
-    from .decision import add_decision_routes
-    from .pooling import add_pooling_routes
-
     add_pooling_routes(api)
     add_decision_routes(api)
 
     @api.get("/v1/models", tags=["models"])
-    async def models(capability: Literal["chat", "embedding", "rerank", "decision"] | None = None):
+    async def models(capability: Capability | None = None):
         return {
             "object": "list",
             "data": [
@@ -158,76 +110,18 @@ def create_app(settings: Settings | None = None, *, transport=None) -> FastAPI:
 
     @api.post("/v1/responses", tags=["inference"])
     async def responses(body: ResponsesRequest, request: Request):
-        messages = []
-        if body.instructions:
-            messages.append({"role": "system", "content": body.instructions})
-        if isinstance(body.input, str):
-            messages.append({"role": "user", "content": body.input})
-        else:
-            for item in body.input:
-                if item.get("type", "message") != "message":
-                    raise HTTPException(400, "Only message input items are supported")
-                content = item.get("content")
-                if isinstance(content, list):
-                    converted = []
-                    for part in content:
-                        if not isinstance(part, dict):
-                            raise HTTPException(400, "Invalid Responses content item")
-                        if part.get("type") == "input_text":
-                            converted.append({"type": "text", "text": part.get("text")})
-                        elif part.get("type") == "input_image":
-                            converted.append(
-                                {"type": "image_url", "image_url": {"url": part.get("image_url")}}
-                            )
-                        else:
-                            raise HTTPException(400, "Unsupported Responses content type")
-                    content = converted
-                messages.append({"role": item.get("role", "user"), "content": content})
-        # Construct inside a request handler: turn Pydantic errors into client errors explicitly.
-        from pydantic import ValidationError
-
-        try:
-            chat_body = ChatRequest(
-                model=body.model,
-                messages=messages,
-                max_tokens=body.max_output_tokens,
-                temperature=body.temperature,
-                top_p=body.top_p,
-                stream=body.stream,
-            )
-        except ValidationError as exc:
-            raise HTTPException(422, "Invalid Responses messages") from exc
+        chat_body = to_chat_request(body)
         if body.stream:
             from .streaming import responses_response
 
             return await responses_response(chat_body, request.app.state.engine)
         result = await complete(chat_body, request.app.state.engine)
-        text = result["choices"][0]["message"]["content"]
-        incomplete = result["choices"][0]["finish_reason"] == "length"
-        return {
-            "id": f"resp_{uuid4().hex}",
-            "object": "response",
-            "created_at": result["created"],
-            "status": "incomplete" if incomplete else "completed",
-            "error": None,
-            "incomplete_details": {"reason": "max_output_tokens"} if incomplete else None,
-            "model": result["model"],
-            "store": False,
-            "output": [
-                {
-                    "id": f"msg_{uuid4().hex}",
-                    "type": "message",
-                    "status": "completed",
-                    "role": "assistant",
-                    "content": [{"type": "output_text", "text": text, "annotations": []}],
-                }
-            ],
-            "usage": {
-                "input_tokens": result["usage"]["prompt_tokens"],
-                "output_tokens": result["usage"]["completion_tokens"],
-                "total_tokens": result["usage"]["total_tokens"],
-            },
-        }
+        return finish_response(
+            new_response(result["model"], result["created"]),
+            result,
+            message_id=f"msg_{uuid4().hex}",
+            text=result["choices"][0]["message"]["content"],
+        )
 
     @api.get("/health/ready", tags=["health"])
     async def ready(request: Request):
@@ -254,8 +148,6 @@ def create_app(settings: Settings | None = None, *, transport=None) -> FastAPI:
         supplied = request.headers.get("authorization", "")
         if not hmac.compare_digest(supplied.encode(), f"Bearer {settings.management_key}".encode()):
             raise HTTPException(401, "Invalid management key")
-
-    from .runtime.config import EngineSpec
 
     admin = APIRouter(
         prefix="/admin/engines", tags=["management"], dependencies=[Depends(admin_auth)]

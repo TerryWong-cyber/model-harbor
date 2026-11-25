@@ -59,6 +59,12 @@ def managed(tmp_path, monkeypatch):
                 spec = json.loads(process.args[-1])
                 if spec["port"] == request.url.port:
                     env = process.kwargs["env"]
+                    expected_path = (
+                        "/internal/health"
+                        if spec["capability"] in {"chat", "decision"}
+                        else "/v1/models"
+                    )
+                    assert request.url.path == expected_path
                     assert (
                         request.headers["Authorization"] == "Bearer " + env["HARBOR_ENGINE_TOKEN"]
                     )
@@ -240,34 +246,28 @@ def test_existing_aliases_get_internal_auth_and_restore(managed):
     assert settings.models["qwen3-vl-8b-instruct"] is alias
 
 
-def test_managed_pooling_lifecycle(managed):
+@pytest.mark.parametrize(
+    "capability,options",
+    [
+        ("embedding", {"embedding_model": "qwen3-embedding-4b"}),
+        ("decision", {"trust_remote_code": True}),
+    ],
+)
+def test_managed_engine_registers_capability(managed, capability, options):
     client, state, tmp_path = managed
-    response = start(
-        client, tmp_path, name="embed", capability="embedding", embedding_model="qwen3-embedding-4b"
-    )
+    response = start(client, tmp_path, capability=capability, **options)
     assert response.status_code == 202
     engine_id = response.json()["id"]
     wait_status(client, engine_id, "ready")
-    route = state["settings"].models["embed"]
-    assert route.capability == "embedding"
-    assert route.upstream_model == "embed"
-    assert route.embedding_model == "qwen3-embedding-4b"
+    route = state["settings"].models["managed"]
+    assert route.capability == capability
+    assert route.upstream_model == "managed"
+    assert route.embedding_model == options.get("embedding_model")
     assert client.delete(f"/admin/engines/{engine_id}").status_code == 200
-    assert "embed" not in state["settings"].models
+    assert "managed" not in state["settings"].models
 
 
 def test_managed_pooling_rejects_unknown_format_model(managed):
     client, _, tmp_path = managed
     response = start(client, tmp_path, name="custom", capability="embedding")
     assert response.status_code == 400
-
-
-def test_decision_manager_identity_registration_and_stop(managed):
-    client, state, tmp_path = managed
-    response = start(client, tmp_path, capability="decision", trust_remote_code=True)
-    assert response.status_code == 202
-    engine_id = response.json()["id"]
-    wait_status(client, engine_id, "ready")
-    assert state["settings"].models["managed"].capability == "decision"
-    assert client.delete(f"/admin/engines/{engine_id}").status_code == 200
-    assert "managed" not in state["settings"].models

@@ -10,6 +10,8 @@ import re
 
 from fastapi import HTTPException
 
+from .parsing import MarkerMatcher
+
 STRING = '<|"|>'
 THOUGHT = "<|channel>thought\n"
 CHANNEL_END = "<channel|>"
@@ -172,23 +174,46 @@ class GemmaIncrementalParser:
         "<tool_response|>",
         STRING,
     )
+    matcher = MarkerMatcher(markers)
 
     def __init__(self, thinking=False, reasoning_in_prompt=False):
         self.thinking = thinking
-        self.channel = "reasoning_content" if reasoning_in_prompt else "content"
         self.in_reasoning = reasoning_in_prompt
         self.reasoned = reasoning_in_prompt
-        self.in_tool = False
         self.ended = False
         self.buffer = ""
-        self.tool_count = 0
+        self.has_tool_call = False
         self.tool_scanner = None
+
+    @property
+    def channel(self):
+        return "reasoning_content" if self.in_reasoning else "content"
+
+    def _handle_marker(self, marker):
+        if marker == THOUGHT:
+            if not self.thinking or self.reasoned or self.ended:
+                raise HTTPException(502, "Unexpected Gemma reasoning block")
+            self.reasoned = self.in_reasoning = True
+        elif marker == CHANNEL_END:
+            if not self.in_reasoning:
+                raise HTTPException(502, "Unexpected Gemma reasoning delimiter")
+            self.in_reasoning = False
+        elif marker == TOOL_START:
+            if self.in_reasoning or self.ended:
+                raise HTTPException(502, "Unexpected Gemma tool call")
+            self.tool_scanner = ToolScanner()
+        elif marker in {"<turn|>", "<eos>", "<|tool_response>"}:
+            if self.in_reasoning or (marker == "<|tool_response>" and not self.has_tool_call):
+                raise HTTPException(502, "Unexpected Gemma turn end")
+            self.ended = True
+        else:
+            raise HTTPException(502, "Unexpected Gemma protocol delimiter")
 
     def feed(self, text, final=False):
         self.buffer += text
         events = []
         while self.buffer:
-            if self.in_tool:
+            if self.tool_scanner is not None:
                 end = self.tool_scanner.end(self.buffer)
                 if end < 0:
                     if final:
@@ -199,14 +224,13 @@ class GemmaIncrementalParser:
                 except (ValueError, RecursionError) as exc:
                     raise HTTPException(502, "Malformed Gemma tool call") from exc
                 self.buffer = self.buffer[end + len(TOOL_END) :]
-                self.in_tool = False
-                self.tool_count += 1
+                self.tool_scanner = None
+                self.has_tool_call = True
                 events.append(("tool", call))
                 continue
-            matches = [(self.buffer.find(m), m) for m in self.markers if m in self.buffer]
-            if matches:
-                # THOUGHT and its shorter channel prefix start at the same position.
-                position, marker = min(matches, key=lambda item: (item[0], -len(item[1])))
+            match = self.matcher.search(self.buffer)
+            if match:
+                position, marker = match.start(), match.group()
                 if (
                     marker == "<|channel>"
                     and not final
@@ -221,34 +245,10 @@ class GemmaIncrementalParser:
                         raise HTTPException(502, "Unexpected Gemma output after turn end")
                     if not self.ended:
                         events.append((self.channel, self.buffer[:position]))
-                self.buffer = self.buffer[position + len(marker) :]
-                if marker == THOUGHT:
-                    if not self.thinking or self.reasoned or self.ended:
-                        raise HTTPException(502, "Unexpected Gemma reasoning block")
-                    self.reasoned = self.in_reasoning = True
-                    self.channel = "reasoning_content"
-                elif marker == CHANNEL_END:
-                    if not self.in_reasoning:
-                        raise HTTPException(502, "Unexpected Gemma reasoning delimiter")
-                    self.in_reasoning = False
-                    self.channel = "content"
-                elif marker == TOOL_START:
-                    if self.in_reasoning or self.ended:
-                        raise HTTPException(502, "Unexpected Gemma tool call")
-                    self.in_tool = True
-                    self.tool_scanner = ToolScanner()
-                elif marker in {"<turn|>", "<eos>", "<|tool_response>"}:
-                    if self.in_reasoning or (marker == "<|tool_response>" and not self.tool_count):
-                        raise HTTPException(502, "Unexpected Gemma turn end")
-                    self.ended = True
-                else:
-                    raise HTTPException(502, "Unexpected Gemma protocol delimiter")
+                self.buffer = self.buffer[match.end() :]
+                self._handle_marker(marker)
                 continue
-            keep = 0
-            for marker in self.markers:
-                for size in range(1, len(marker)):
-                    if self.buffer.endswith(marker[:size]):
-                        keep = max(keep, size)
+            keep = self.matcher.partial_suffix_length(self.buffer)
             if final:
                 if keep >= 2:
                     raise HTTPException(502, "Incomplete Gemma protocol delimiter")
@@ -261,7 +261,7 @@ class GemmaIncrementalParser:
                     events.append((self.channel, safe))
             self.buffer = self.buffer[-keep:] if keep else ""
             break
-        if final and (self.in_tool or self.in_reasoning or self.buffer):
+        if final and (self.tool_scanner is not None or self.in_reasoning or self.buffer):
             raise HTTPException(502, "Incomplete Gemma response")
         return events
 

@@ -1,15 +1,11 @@
 """Public embedding and reranking request adapters."""
 
-import time
 from typing import Any, Literal
 
-import httpx
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import JSONResponse
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
-from .observability import diagnostics
-from .pooling_models import format_embedding_input, get_model_spec
+from .pooling_models import InputType, format_embedding_input, get_model_spec
 
 
 class EmbeddingRequest(BaseModel):
@@ -18,7 +14,7 @@ class EmbeddingRequest(BaseModel):
     model: str = "qwen3-embedding-0.6b"
     encoding_format: Literal["float", "base64"] = "float"
     dimensions: int | None = Field(default=None, gt=0)
-    input_type: Literal["raw", "query", "document"] = "raw"
+    input_type: InputType = "raw"
     instruction: str | None = None
     title: str | None = None
 
@@ -48,33 +44,6 @@ def resolve_route(engine, requested, capability):
     return canonical, engine.route_for(canonical, capability)
 
 
-async def forward(engine, route, path, payload, requested, *, include_timing=False):
-    started = time.perf_counter()
-    try:
-        async with engine.slots:
-            response = await engine.client.post(
-                f"{route.url}{path}", json=payload, headers=engine.headers(route)
-            )
-    except httpx.TimeoutException as exc:
-        raise HTTPException(504, "Model engine timed out") from exc
-    except httpx.RequestError as exc:
-        raise HTTPException(502, "Model engine unavailable") from exc
-    try:
-        content = response.json()
-    except ValueError as exc:
-        raise HTTPException(502, "Invalid model engine response") from exc
-    if response.is_success and isinstance(content, dict):
-        content["model"] = requested
-        if include_timing:
-            content["timing"] = {
-                "inference_ms": diagnostics(content.get("timing")).get("inference_ms"),
-                "gateway_ms": (time.perf_counter() - started) * 1000,
-            }
-    if response.is_error and response.status_code not in {400, 413, 422, 429}:
-        raise HTTPException(502, f"Model engine returned HTTP {response.status_code}")
-    return JSONResponse(content, status_code=response.status_code)
-
-
 def add_pooling_routes(api: APIRouter):
     @api.post("/v1/embeddings", tags=["inference"])
     async def embeddings(body: EmbeddingRequest, request: Request):
@@ -97,7 +66,7 @@ def add_pooling_routes(api: APIRouter):
             raise HTTPException(400, "Too many embedding inputs")
         payload = body.model_dump(exclude_none=True, exclude={"input_type", "instruction", "title"})
         payload.update(model=route.upstream_model or name, input=formatted)
-        return await forward(engine, route, "/v1/embeddings", payload, body.model)
+        return await engine.forward(route, "/v1/embeddings", payload, body.model)
 
     @api.post("/rerank", tags=["inference"])
     @api.post("/v1/rerank", tags=["inference"])
@@ -113,4 +82,4 @@ def add_pooling_routes(api: APIRouter):
             raise HTTPException(400, "documents must not contain empty strings")
         payload = body.model_dump(exclude_none=True)
         payload["model"] = route.upstream_model or name
-        return await forward(engine, route, "/v1/rerank", payload, body.model)
+        return await engine.forward(route, "/v1/rerank", payload, body.model)

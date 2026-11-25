@@ -1,17 +1,15 @@
 # Model Harbor
 
-本地 MaaS（Model as a Service）服务，包含网关、vLLM 引擎和本机模型进程管理。由 `qwen3_server.py`、`qwen3_vllm_engine.py` 和 `qwen_tool_calls.py` 迁移重构，原项目文件保持不变。
+本地 MaaS（Model as a Service）网关，按模型名将聊天、向量、重排和决策请求转发到独立引擎，也支持启动和管理本机模型进程。
 
 ```text
 外部调用方 / n8n / LangChain
         ↓ HTTP / SSE + 可选推理 API Key
 Model Harbor 网关 :5057
-        ├─ /v1/chat/completions、/v1/responses
-        ├─ 旧批量 / 翻译接口
+        ├─ /v1/chat/completions、/v1/responses → vLLM 聊天引擎
+        ├─ /v1/embeddings、/v1/rerank → vLLM pooling 引擎
+        ├─ /v1/systemone → Transformers 决策引擎
         └─ /admin/engines → 启动、监控、停止本机引擎子进程
-        ↓ 模型路由 / 连接复用 / 并发限制
-独立 vLLM 引擎 :5058 / :5059 / ...
-        /internal/generate /internal/generate_stream
 ```
 
 普通网关不需要安装 GPU 依赖；运行模型的环境需要兼容的 Linux、GPU、CUDA 和 vLLM。模型权重不包含在仓库内。当前内部适配器支持 Qwen 和 Gemma 4 的聊天模板、thinking 和工具标记；不会自动适配任意模型的专有输出格式。
@@ -36,9 +34,7 @@ python -m model_harbor serve
 pip install -e '.[gpu]'
 ```
 
-也可在已有且与 CUDA/模型版本兼容的 vLLM 环境中安装本项目。vLLM/Transformers 的版本需要支持实际模型架构；尤其新模型不能仅凭目录名称判断兼容性。当前 macOS 开发环境只验证了模拟引擎，不代表 GPU 加载已验证。
-
-已有可用的 GPU 环境需要保留依赖版本时，使用 `python -m pip install -e .` 安装本项目即可，无需重新安装 `[gpu]` 或升级 vLLM、PyTorch、Transformers。Python 3.10 的独立环境已用于 CPU 测试；GPU 推理仍需在目标服务器验证。
+已有 GPU 环境可用 `python -m pip install -e .` 安装本项目，沿用与 CUDA、模型架构兼容的 vLLM、PyTorch 和 Transformers 版本。
 
 ## 方式一：命令行启动模型
 
@@ -66,7 +62,7 @@ python -m model_harbor engine \
   --max-model-len 64000
 ```
 
-兼容原参数 `--model-path`、`--port`、`--gpu-id`、`--gpu-util`、`--quantization`、`--max-model-len`。新入口也可以使用 `model-harbor engine ...`。GPU 可见设备在导入 vLLM/torch 前设置，不再强制旧的 `VLLM_USE_V1=0`。
+也可使用 `model-harbor engine ...`。引擎在导入 vLLM 或 PyTorch 前按 `--gpu-id` 设置可见设备。
 
 多 GPU / 量化示例：
 
@@ -78,7 +74,7 @@ model-harbor engine \
   --max-num-seqs 64 --max-num-batched-tokens 8192
 ```
 
-量化参数现在真正传入 `AsyncEngineArgs`，不再被注释忽略；具体量化格式必须与权重/硬件匹配。完整参数见 `python -m model_harbor engine --help`。
+量化格式须与权重和硬件匹配。完整参数见 `python -m model_harbor engine --help`。
 
 | 参数 | 默认值 / 用途 |
 | --- | --- |
@@ -204,9 +200,12 @@ API 参数名使用下划线，除 CLI 选项对应参数外，另支持 `startu
 
 | 路径 | 功能 |
 | --- | --- |
-| `GET /v1/models` | 列出配置模型和已就绪的动态模型；每项含 `capability`，可用 `?capability=chat`、`embedding` 或 `rerank` 筛选 |
+| `GET /v1/models` | 列出配置模型和已就绪的动态模型，支持按 `chat`、`embedding`、`rerank` 或 `decision` 筛选 |
 | `POST /v1/chat/completions` | 聊天、多图、工具调用、thinking、JSON 输出；支持 `stream=true` |
 | `POST /v1/responses` | 无状态 Responses 子集；支持 `stream=true` |
+| `POST /v1/embeddings` | 向量生成，支持文本和 token ID |
+| `POST /v1/rerank` | 文档重排，也可使用 `/rerank` 或 `/v2/rerank` |
+| `POST /v1/systemone` | 根据输入状态、问题及可选图片执行决策推理 |
 | `GET /health/live` | 网关存活 |
 | `GET /health/ready` | 所有已注册引擎的指标可达性，无模型时为 503 |
 
@@ -252,7 +251,7 @@ curl -N http://127.0.0.1:5057/v1/responses \
 
 此子集不支持存储、previous_response_id、工具调用、thinking 开关或后台任务；`store=true` 和未支持字段被拒绝。工具调用与 thinking 请使用聊天接口。
 
-### 输入与迁移
+### 聊天输入
 
 图片使用 `{"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}`。保持 RGB/JPEG 转换、小尺寸补白、字节与源像素总额限制，不改变模型自身缩放策略。远程图片仅允许显式可信主机，禁止重定向；可信名单内的主机和 DNS 需要由部署方信任。
 
@@ -260,7 +259,7 @@ curl -N http://127.0.0.1:5057/v1/responses \
 
 thinking 优先级：顶层 `enable_thinking` → 顶层 `chat_template_kwargs` → 嵌套 `extra_body.chat_template_kwargs` → `extra_body.enable_thinking` → false。
 
-旧的 `/api/qwen_vl/generate_batch`、`/api/inference/qwen_translate`、`/api/qwen_vl/metrics` 和 `/api/qwen_vl/health` 已移除。调用方应使用 `/v1/chat/completions`，自行管理批量并发、输入顺序和翻译提示词。示例：`{"model":"gemma4-26b-a4b","messages":[{"role":"user","content":"Translate: Hello"}],"enable_thinking":false,"stream":false}`。先迁移所有调用方，再部署此版本；`/health/ready` 仅检查可达性，不包含旧接口的过载阈值。
+批量聊天和翻译均使用 `/v1/chat/completions`，由调用方管理并发、输入顺序和翻译提示词。
 
 ## 环境配置
 
@@ -281,7 +280,7 @@ thinking 优先级：顶层 `enable_thinking` → 顶层 `chat_template_kwargs` 
 | `MAX_IMAGE_PIXELS` / `MAX_REQUEST_PIXELS` | `67108864` / `67108864` |
 | `MAX_IMAGES_PER_PROMPT` / `IMAGE_ALLOWED_HOSTS` | `10` / `[]` |
 
-模型名精确匹配，未知模型返回 404。别名用独立配置条目指向相同 URL；静态目录不意味着模型就绪。同一 URL 的指标探测去重。旧健康检查保留 waiting > 20、swapped > 0、KV cache > 95% 的阈值。
+可为同一引擎配置多个路由名。`/health/ready` 对每个不同的 URL 发起一次指标探测，模型别名共享探测结果。
 
 默认只监听本机且无鉴权。对其他机器开放时设置推理/管理 Key，并通过 HTTPS 反向代理访问；代理需关闭 SSE 缓冲并配置足够的读取超时。并发限制按网关进程计算，当前是共享密钥模式，没有租户、计费、配额、持久任务队列或 GPU 资源调度。
 
@@ -338,14 +337,6 @@ curl -N http://127.0.0.1:5057/v1/chat/completions \
 
 SSE 返回 HTTP 200 只表示响应头已经发出，最终成功与否看 `outcome`。流中发生错误时，`http_request_finished` 会记录 `http_status=200`、`outcome=failed`，不会将其记为成功推理。断开连接记录 cancelled，并释放并发名额。
 
-### 更新日志功能是否需要重载模型
-
-- **先只更新网关**：同步新代码并重启独立运行的网关，可立刻看到调用成功/失败、耗时、片段数和成功响应的真实 token。旧引擎的通用失败事件缺少错误原因和 token，新网关无法从中恢复这些数据，会显示 `usage_available=false`。
-- **完整失败诊断**：引擎也需要运行新版代码，需在维护时重启该引擎进程、重新加载已有权重，无需重新训练或下载模型。没有对运行中 Python 进程进行代码热替换。
-- **管理 API 启动的模型**：网关退出会停止其管理的子进程，不能把这种部署的“重启网关”当成无模型重载操作。上线前先确认进程启动方式；不建议通过 SIGKILL 绕过清理。
-
-后续 EFK 可采集 stdout JSON 并按 request_id 关联，无需修改业务接口。本改动不主动连接或上报到任何日志服务。
-
 ## 验证与代码组织
 
 ```bash
@@ -358,16 +349,14 @@ python tests/http_smoke.py
 
 常规测试覆盖路由、鉴权、图片限制、累计转增量、thinking/工具标记分片、结构化结果、SSE 错误、断开取消、管理生命周期/超时/身份探测/冲突/文件锁。HTTP smoke 验证实际分段到达、断开传播、并发名额释放，以及真实子进程启动到停止的链路。它们不代表真实 GPU、模型权重或生产部署已经验证。
 
-- `runtime/config.py`、`runtime/server.py`、`runtime/parsing.py`、`runtime/gemma.py`：引擎参数、vLLM 推理服务及 Qwen / Gemma 4 解析。
-- `cli.py`、`__main__.py`：命令行入口。
-- `manager.py`：本机模型子进程监督。
-- `config.py`、`engine.py`：网关配置、引擎客户端与流协议。
-- `chat.py`、`streaming.py`：消息转换、结果校验、增量解析与 SSE。
-- `app.py`、`schemas.py`、`images.py`：HTTP 接口、请求校验和图片处理。
+- 网关入口在 `app.py`，路由配置在 `config.py`。`engine.py` 负责上游请求、并发限制和流协议。
+- `chat.py` 和 `responses.py` 处理聊天与 Responses 协议转换，`streaming.py` 输出 SSE。`pooling.py` 和 `decision.py` 适配向量、重排和决策请求。
+- `cli.py` 提供命令行入口，`manager.py` 监督本机引擎子进程。两种启动方式共用 `runtime/config.py` 的引擎配置。
+- `runtime/server.py` 和 `runtime/decision.py` 分别实现聊天与决策推理，共用 `runtime/http.py` 的鉴权和健康检查。向量和重排引擎通过 `runtime/pooling.py` 启动。
 
 引擎接口实现参考 [vLLM AsyncLLM 官方文档](https://docs.vllm.ai/en/stable/api/vllm/v1/engine/async_llm/)；AsyncLLMEngine 在当前文档中作为兼容入口保留。本项目未在本机 GPU 实测具体 vLLM 版本。
 
-## Embedding 与 Reranker 迁移
+## Embedding 与 Reranker
 
 统一网关支持 `/v1/embeddings` 和 `/rerank`、`/v1/rerank`、`/v2/rerank`。模型进程使用 vLLM pooling，按模型独立启动；需要目标 Linux/CUDA 环境安装兼容模型的 vLLM。本地测试使用模拟上游，尚未验证 GPU 加载或实际推理。网关使用现有 `HARBOR_API_KEYS`、并发和请求大小限制；embedding 批次及 rerank 文档数量受 `HARBOR_MAX_BATCH_ITEMS` 限制。
 
@@ -406,7 +395,7 @@ rerank 启动器沿用原 Qwen3-Reranker 原始权重的分类转换与 prompt �
 
 自定义 embedding 名称需要提供 `embedding_model`；名称无法识别时也会尝试从模型目录推断。reranker 使用 `"capability":"rerank"`，并根据实际 GPU 配置 `dtype` 和长度。管理器以随机内部密钥请求 pooling 的 `/v1/models`，核对 served model name 后注册；聊天引擎仍使用实例 ID 探测。pooling 探测不具备聊天引擎同等的实例 ID 保证，端口检查与绑定之间仍有竞态。pooling 的内部密钥作为 vLLM 命令行参数传入，可能被同机有权限的进程查看；请限制服务器进程查看权限。启动、停止、日志和网关退出行为沿用现有管理 API 的限制。引擎默认仅绑定 loopback；需要远程访问时应配置网络隔离和鉴权。
 
-Rerank 请求支持 `documents` 和旧字段 `texts`，返回 vLLM 的 `results` 与真实 `relevance_score`，`index` 对应原始输入；它沿用较新的 reranker 网关响应格式。更旧的合并服务 `/rerank` 返回的是 `{index, score}` 数组，客户端若依赖该格式需调整。旧合并服务依赖的 `rerank_manager.py` 在给定路径中不存在，未迁移其模拟分数实现。健康检查使用 pooling 的 `/metrics`，它证明端点可访问，不等于实际推理成功。
+Rerank 请求同时支持 `documents` 和 `texts`。vLLM 返回的 `results` 包含相关性分数 `relevance_score` 和原始输入位置 `index`。pooling 引擎使用 `/metrics` 做就绪探测。
 
 ## LiquidAI d1-2B 决策引擎
 

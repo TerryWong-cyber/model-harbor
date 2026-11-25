@@ -195,7 +195,10 @@ def test_cli_no_gpu_needed_for_help_and_invalid_path(tmp_path):
     assert exit.value.code == 2
 
 
-def test_prepare_preserves_tools_and_converts_images_without_mutating_input(tmp_path, monkeypatch):
+@pytest.mark.parametrize("family, image_format", [("qwen", "JPEG"), ("gemma4", "PNG")])
+def test_prompt_preparation_preserves_image_and_tool_history(
+    tmp_path, monkeypatch, family, image_format
+):
     import base64
     import io
 
@@ -218,14 +221,20 @@ def test_prepare_preserves_tools_and_converts_images_without_mutating_input(tmp_
         return "rendered prompt"
 
     output = io.BytesIO()
-    Image.new("RGB", (28, 28)).save(output, "JPEG")
+    Image.new("RGB", (28, 28)).save(output, image_format)
     encoded = base64.b64encode(output.getvalue()).decode()
     request = InternalRequest(
         conversation=[
             {
                 "role": "assistant",
                 "content": "",
-                "tool_calls": [{"function": {"name": "lookup", "arguments": {"q": "x"}}}],
+                "tool_calls": [
+                    {
+                        "id": "call_old",
+                        "type": "function",
+                        "function": {"name": "lookup", "arguments": {"q": "x"}},
+                    }
+                ],
             },
             {"role": "tool", "content": "found", "tool_call_id": "call_old"},
             {
@@ -239,7 +248,7 @@ def test_prepare_preserves_tools_and_converts_images_without_mutating_input(tmp_
         tools=[{"type": "function", "function": {"name": "lookup"}}],
         do_sample=True,
     )
-    runtime = VLLMRuntime(spec(tmp_path))
+    runtime = VLLMRuntime(spec(tmp_path, model_family=family))
     runtime.processor = SimpleNamespace(apply_chat_template=template)
     prompt, _ = runtime.prepare(request)
     assert prompt["prompt"] == "rendered prompt"
@@ -247,6 +256,7 @@ def test_prepare_preserves_tools_and_converts_images_without_mutating_input(tmp_
     assert captured["sampling"]["output_kind"] == "cumulative"
     assert captured["template"]["tools"] == request.tools
     history = captured["template"]["conversation"]
+    assert history[0]["tool_calls"] == request.conversation[0]["tool_calls"]
     assert history[1]["tool_call_id"] == "call_old"
     assert history[2]["content"][0] == {"type": "image"}
     assert request.conversation[2]["content"][0]["image_base64"] == encoded

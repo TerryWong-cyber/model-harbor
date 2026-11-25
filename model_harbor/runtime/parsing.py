@@ -1,4 +1,4 @@
-"""Parse tool calls emitted by the Qwen chat-template variants used here."""
+"""Model protocol delimiter matching and Qwen chat output parsing."""
 
 from __future__ import annotations
 
@@ -19,6 +19,26 @@ _QWEN35_PARAMETER_RE = re.compile(
     r"<parameter=([A-Za-z0-9_.:-]+)>\s*(.*?)\s*</parameter>",
     flags=re.DOTALL,
 )
+
+
+class MarkerMatcher:
+    """Find full delimiters and hold back unfinished delimiters across chunks."""
+
+    def __init__(self, markers: tuple[str, ...]):
+        # Longer alternatives win when one marker starts with another.
+        ordered = sorted(markers, key=len, reverse=True)
+        self._pattern = re.compile("|".join(re.escape(marker) for marker in ordered))
+        self._prefixes = {marker[:size] for marker in markers for size in range(1, len(marker))}
+        self._max_prefix = len(ordered[0]) - 1
+
+    def search(self, text: str) -> re.Match[str] | None:
+        return self._pattern.search(text)
+
+    def partial_suffix_length(self, text: str) -> int:
+        for size in range(min(len(text), self._max_prefix), 0, -1):
+            if text[-size:] in self._prefixes:
+                return size
+        return 0
 
 
 def _coerce_qwen35_parameter(value: str) -> Any:

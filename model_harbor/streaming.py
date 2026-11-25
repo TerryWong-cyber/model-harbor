@@ -10,14 +10,16 @@ from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
 from starlette.background import BackgroundTask
 
-from .chat import format_completion, prepare
-from .observability import log_stream_failure, request_context
+from .chat import format_completion, format_tool_call, prepare
+from .observability import log_inference_failure, request_context
+from .responses import finish_response, new_response
 from .runtime.gemma import GemmaIncrementalParser
-from .runtime.parsing import parse_qwen_tool_calls
+from .runtime.parsing import MarkerMatcher, parse_qwen_tool_calls
 
 
 class IncrementalParser:
     markers = ("<think>", "</think>", "<tool_call>")
+    matcher = MarkerMatcher(markers)
 
     def __init__(self, thinking=False):
         self.thinking = thinking
@@ -44,16 +46,12 @@ class IncrementalParser:
                 events.append(("tool", calls[0]))
                 self.in_tool = False
                 continue
-            matches = [
-                (self.buffer.find(marker), marker)
-                for marker in self.markers
-                if marker in self.buffer
-            ]
-            if matches:
-                position, marker = min(matches)
+            match = self.matcher.search(self.buffer)
+            if match:
+                position, marker = match.start(), match.group()
                 if position:
                     events.append((self.channel, self.buffer[:position]))
-                self.buffer = self.buffer[position + len(marker) :]
+                self.buffer = self.buffer[match.end() :]
                 if marker == "<tool_call>":
                     if self.channel == "reasoning_content":
                         raise HTTPException(502, "Tool call appeared inside reasoning")
@@ -67,12 +65,7 @@ class IncrementalParser:
                     self.closed_thinking = True
                     self.channel = "content"
                 continue
-            keep = 0
-            if not final:
-                for marker in self.markers:
-                    for length in range(1, len(marker)):
-                        if self.buffer.endswith(marker[:length]):
-                            keep = max(keep, length)
+            keep = 0 if final else self.matcher.partial_suffix_length(self.buffer)
             safe = self.buffer[:-keep] if keep else self.buffer
             if safe:
                 events.append((self.channel, safe))
@@ -90,7 +83,7 @@ def sse(value, event=None):
     return prefix + "data: " + json.dumps(value, ensure_ascii=False) + "\n\n"
 
 
-async def decoded_events(body, engine, prepared, upstream, first):
+async def decoded_events(body, prepared, upstream, first):
     family = first.get("model_family", "qwen")
     reasoning_in_prompt = first.get("reasoning_in_prompt", False)
     if family not in {"qwen", "gemma4"} or not isinstance(reasoning_in_prompt, bool):
@@ -103,32 +96,18 @@ async def decoded_events(body, engine, prepared, upstream, first):
         else IncrementalParser(prepared.enabled)
     )
     offered = {tool["function"]["name"] for tool in prepared.tools}
-    tool_index = 0
-    seen_text, seen_calls = "", []
+    seen_text, seen_calls = [], []
 
     def convert(items):
-        nonlocal tool_index, seen_text
         for channel, value in items:
             if channel == "tool":
                 if value["name"] not in offered:
                     raise HTTPException(502, "Model selected an unavailable tool")
+                call = {"index": len(seen_calls), **format_tool_call(value)}
                 seen_calls.append(value)
-                yield {
-                    "tool_calls": [
-                        {
-                            "index": tool_index,
-                            "id": f"call_{uuid4().hex}",
-                            "type": "function",
-                            "function": {
-                                "name": value["name"],
-                                "arguments": json.dumps(value["arguments"], ensure_ascii=False),
-                            },
-                        }
-                    ]
-                }
-                tool_index += 1
+                yield {"tool_calls": [call]}
             elif channel == "content":
-                seen_text += value
+                seen_text.append(value)
                 # Structured text is withheld until the complete JSON passes validation.
                 if not body.response_format:
                     yield {channel: value}
@@ -151,14 +130,17 @@ async def decoded_events(body, engine, prepared, upstream, first):
                     yield {"delta": delta}
                 result = event["result"]
                 packet = format_completion(body, prepared, result)
-                expected = packet["choices"][0]["message"]["content"] or ""
-                if seen_text.strip() != result.get(
-                    "parsed_text", result.get("raw_text", "")
-                ).strip() or seen_calls != (result.get("tool_calls") or []):
+                text = "".join(seen_text)
+                final_text = result.get("parsed_text", result.get("raw_text", ""))
+                if text.strip() != final_text.strip() or seen_calls != (
+                    result.get("tool_calls") or []
+                ):
                     raise HTTPException(502, "Engine stream and final result disagree")
-                if body.response_format and expected:
-                    yield {"delta": {"content": expected}}
-                yield {"done": packet}
+                if body.response_format:
+                    text = packet["choices"][0]["message"]["content"] or ""
+                    if text:
+                        yield {"delta": {"content": text}}
+                yield {"done": packet, "text": text}
                 return
             try:
                 event = await anext(upstream)
@@ -174,7 +156,7 @@ async def open_events(body, engine):
     except BaseException:
         await upstream.aclose()
         raise
-    return prepared, upstream, decoded_events(body, engine, prepared, upstream, first)
+    return prepared, upstream, decoded_events(body, prepared, upstream, first)
 
 
 def stream_error(exc):
@@ -184,6 +166,15 @@ def stream_error(exc):
         "code": "stream_error",
         "request_id": (request_context.get() or {}).get("request_id"),
     }
+
+
+def sse_response(content, upstream):
+    return StreamingResponse(
+        content,
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        background=BackgroundTask(upstream.aclose),
+    )
 
 
 async def chat_response(body, engine):
@@ -214,35 +205,22 @@ async def chat_response(body, engine):
                             usage.update(choices=[], usage=result["usage"])
                             yield sse(usage)
         except Exception as exc:
-            log_stream_failure(exc, model=prepared.model, endpoint="/v1/chat/completions")
+            log_inference_failure(
+                "stream_failed", exc, model=prepared.model, endpoint="/v1/chat/completions"
+            )
             yield sse({"error": stream_error(exc)})
         finally:
             with anyio.CancelScope(shield=True):
                 await upstream.aclose()
         yield "data: [DONE]\n\n"
 
-    return StreamingResponse(
-        content(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-        background=BackgroundTask(upstream.aclose),
-    )
+    return sse_response(content(), upstream)
 
 
 async def responses_response(body, engine):
     prepared, upstream, events = await open_events(body, engine)
-    response_id, message_id = f"resp_{uuid4().hex}", f"msg_{uuid4().hex}"
-    response = {
-        "id": response_id,
-        "object": "response",
-        "created_at": int(time.time()),
-        "status": "in_progress",
-        "model": prepared.model,
-        "output": [],
-        "store": False,
-        "error": None,
-        "incomplete_details": None,
-    }
+    response = new_response(prepared.model, int(time.time()))
+    message_id = f"msg_{uuid4().hex}"
     item = {
         "id": message_id,
         "type": "message",
@@ -254,7 +232,6 @@ async def responses_response(body, engine):
 
     async def content():
         sequence = 0
-        text = ""
 
         def emit(kind, **fields):
             nonlocal sequence
@@ -273,43 +250,27 @@ async def responses_response(body, engine):
                     if "delta" in event:
                         delta = event["delta"].get("content", "")
                         if delta:
-                            text += delta
                             yield emit("response.output_text.delta", **ref, delta=delta)
                     else:
-                        packet = event["done"]
-                        part["text"] = text
-                        item.update(status="completed", content=[part])
-                        usage = packet["usage"]
-                        incomplete = packet["choices"][0]["finish_reason"] == "length"
-                        response.update(
-                            status="incomplete" if incomplete else "completed",
-                            output=[item],
-                            usage={
-                                "input_tokens": usage["prompt_tokens"],
-                                "output_tokens": usage["completion_tokens"],
-                                "total_tokens": usage["total_tokens"],
-                            },
+                        text = event["text"]
+                        finished = finish_response(
+                            response, event["done"], message_id=message_id, text=text
                         )
-                        if incomplete:
-                            response["incomplete_details"] = {"reason": "max_output_tokens"}
+                        finished_item = finished["output"][0]
                         yield emit("response.output_text.done", **ref, text=text)
-                        yield emit("response.content_part.done", **ref, part=part)
-                        yield emit("response.output_item.done", output_index=0, item=item)
                         yield emit(
-                            "response.incomplete" if incomplete else "response.completed",
-                            response=response,
+                            "response.content_part.done", **ref, part=finished_item["content"][0]
                         )
+                        yield emit("response.output_item.done", output_index=0, item=finished_item)
+                        yield emit(f"response.{finished['status']}", response=finished)
         except Exception as exc:
-            log_stream_failure(exc, model=prepared.model, endpoint="/v1/responses")
+            log_inference_failure(
+                "stream_failed", exc, model=prepared.model, endpoint="/v1/responses"
+            )
             response.update(status="failed", error=stream_error(exc))
             yield emit("response.failed", response=response)
         finally:
             with anyio.CancelScope(shield=True):
                 await upstream.aclose()
 
-    return StreamingResponse(
-        content(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-        background=BackgroundTask(upstream.aclose),
-    )
+    return sse_response(content(), upstream)
